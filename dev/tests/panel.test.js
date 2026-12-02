@@ -1,0 +1,34 @@
+const {boot,check,done}=require('./harness');
+(async()=>{
+  const mk=(spec)=>{let n=0,out=[];for(const [st,c] of spec)for(let k=0;k<c;k++){n++;out.push({id:'p'+n,name:'Person '+n,stage:st,dates:[]})}return out};
+  const u=boot(mk([['New match',2],['Dating',1],['Ended',3]]));await u.wait(400);
+  const sec=u.root().querySelector('section[aria-label="Your plates"]');
+  check(!!sec&&/^Your plates/.test(sec.textContent),'block has the "Your plates" title');
+  const grid=sec.querySelector('.stat-grid');
+  check(grid.style.getPropertyValue('--cols-m')==='4'&&grid.style.getPropertyValue('--cols-d')==='4','4 cells → 4 columns mobile and desktop');
+  check(grid.querySelectorAll('button').length===4,'grid shows Total + 3 stages in use');
+  const chart=sec.querySelector('[role=img]');
+  check(chart.querySelectorAll('button').length===7,'chart has all 7 stages');
+  check(/New match 2, Crossed paths 0, Talking Stage 0, Dating 1, Relationship 0, Friend-zoned 0, Ended 3/.test(chart.getAttribute('aria-label')),'chart runs left to right in pipeline order with correct counts');
+  const bars=[...chart.querySelectorAll('button > span:last-child')].map(b=>parseInt(b.style.height));
+  check(bars[6]===44&&bars[0]===29&&bars[1]===2,'bar heights scale to the largest stage, zero shows a 2px stub ('+bars.join(',')+')');
+  const listCount=()=>[...u.root().querySelectorAll('h2.font-semibold.text-base')].length;
+  check(listCount()===3,'default Active filter lists 3 people (Ended hidden) — got '+listCount());
+  await u.click(chart.querySelectorAll('button')[6]);
+  check(listCount()===3&&[...u.root().querySelectorAll('[aria-pressed="true"]')].some(b=>/Ended/.test(b.textContent)),'tapping the Ended bar filters to Ended and highlights it');
+  await u.click(sec.querySelector('.stat-grid button'));
+  check(listCount()===6,'tapping Total shows everyone (6) — got '+listCount());
+  await u.click(chart.querySelectorAll('button')[4]);
+  check(listCount()===0,'tapping an empty stage (Relationship) filters to nobody without error');
+
+  const v=boot(mk([['Talking Stage',1]]));await v.wait(400);
+  const g2=v.root().querySelector('.stat-grid');
+  check(g2.style.getPropertyValue('--cols-m')==='2','one stage in use → 2 columns');
+  const w8=boot(mk([['New match',1],['Crossed paths',1],['Talking Stage',1],['Dating',12],['Relationship',1],['Friend-zoned',1],['Ended',1]]));await w8.wait(400);
+  const g3=w8.root().querySelector('.stat-grid');
+  check(g3.style.getPropertyValue('--cols-m')==='4'&&g3.style.getPropertyValue('--cols-d')==='8','all stages in use → 4×2 on mobile, 8 across on desktop');
+  const e=boot([]);await e.wait(400);
+  check(!e.root().querySelector('section[aria-label="Your plates"]'),'no people → no block');
+  check(![u,v,w8,e].some(x=>x.errs.length),'no runtime errors '+JSON.stringify([].concat(...[u,v,w8,e].map(x=>x.errs)).slice(0,3)));
+  done();
+})().catch(e=>{console.error(e);process.exit(1)});

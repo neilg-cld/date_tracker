@@ -1,0 +1,10 @@
+# Installed and generated — recreated by `npm install` and `npm run setup`
+node_modules/
+package-lock.json
+vendor/
+app.html
+app.jsx
+head.html
+tail.html
+dist.html
+*.png
