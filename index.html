@@ -2213,12 +2213,12 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
   {
     "panel": integer — the panel number this session begins in.
     "dayLabel": string or null (the divider exactly as printed above this session, e.g. "Today", "14 July"),
-    "date": string or null (YYYY-MM-DD. RESOLVE THE DIVIDER — see the dating rules below. Null only if this session has no day information of any kind above it.),
+    "date": string or null (YYYY-MM-DD, ONLY when the date itself is printed — a divider or timestamp with a day and month. For "Today", "Yesterday", "Tonight" or a weekday name with no number, return null: the app works those out from when the screenshot was taken, which you cannot see.),
     "summary": string — ONE short sentence, addressed to you, on what this exchange amounted to and how it went. Under 25 words. Always "you" and "she" — never "he", "him", "the user", or your name. Example: "You suggested Saturday and she said yes without hesitating." Not a transcript, not a list of topics.
     "facts": array of short strings — the things worth remembering: what she revealed about her life, work, family, plans or opinions; anything agreed, arranged or declined; questions left unanswered. Concrete only. Leave OUT greetings, weather, "how was your day", compliments and other small talk. Empty array if the session was pure small talk.
     "points": array of {"from": "she" or "me", "point": string, "timeLabel": string or null} — the underlying chronology, one condensed line per meaningful exchange of about 8-15 words, in order. AT MOST 8 PER SESSION: if the day ran longer than that, keep the 8 that matter and let the summary and facts carry the rest. Never let this array make your reply so long that it gets cut off — the summary and facts matter more than the points.
   }
-"dateEvents": array of objects {"panel": integer (which panel this was discussed in — needed to work out what "Saturday" or "today" actually meant AT THAT POINT in the conversation, which may be a different day from where the chat ends), "date": string or null (YYYY-MM-DD if determinable), "dayText": string or null, "timeText": string or null, "venue": string or null, "activity": string or null, "status": "proposed" or "agreed" or "happened" or "cancelled", "proposedBy": "she" or "me" or null} — every meeting between them the chat discusses. Only where a day, a place or a specific activity is named; never from vague talk of meeting sometime. The SAME plan discussed more than once (proposed, then confirmed, then maybe changed) is still one dateEvent per distinct real occasion — do not report the same meetup twice just because it came up in more than one message.
+"dateEvents": array of objects {"panel": integer (which panel this was discussed in — needed to work out what "Saturday" or "today" actually meant AT THAT POINT in the conversation, which may be a different day from where the chat ends), "date": string or null (YYYY-MM-DD ONLY if a calendar date is written, e.g. "the 14th of December". For "tomorrow", "tonight", "Saturday", "next week" return null and put the words in dayText — the app resolves them from the day the message was sent), "dayText": string or null, "timeText": string or null, "venue": string or null, "activity": string or null, "status": "proposed" or "agreed" or "happened" or "cancelled", "proposedBy": "she" or "me" or null} — every meeting between them the chat discusses. Only where a day, a place or a specific activity is named; never from vague talk of meeting sometime. The SAME plan discussed more than once (proposed, then confirmed, then maybe changed) is still one dateEvent per distinct real occasion — do not report the same meetup twice just because it came up in more than one message.
 "summary": string — two or three sentences addressed to him on where the whole conversation stands: tone, momentum, anything agreed or left open. Second person throughout.
 "phoneNumbers": array of strings.
 }
@@ -2232,17 +2232,15 @@ If you can see only one date in the whole image, that is still enough: anchor ev
 
 THIS CHAT MAY BE OLD. He is building a historical record and may import a conversation from months or years ago. Do not assume it is recent:
 - If any divider or timestamp carries a year, use that year for the whole screenshot unless another year is shown.
-- Resolve a relative divider ("Yesterday", "Monday") against the nearest ABSOLUTE date in the same image, not against today's date. "Monday" sitting between "14 July 2024" and "20 July 2024" is 15 July 2024.
-- Only fall back to today's date when the image carries no absolute date anywhere.
+- Leave relative dividers ("Yesterday", "Monday") undated, as below — the app places them using the printed dates around them and the capture date.
 Report what you found in "dateEvidence" so it can be checked.
 
-RESOLVING DATES. You are told today's date below. Chat apps write dividers in several styles and you must convert every one of them to YYYY-MM-DD:
-- "Today" → today's date. "Yesterday" → the day before.
-- A weekday alone ("Monday", "Sat") → the most recent such weekday on or before today.
+RESOLVING DATES. Chat apps write dividers in several styles:
+- "Today", "Yesterday", "Tonight", or a weekday alone ("Monday", "Sat"): DO NOT convert these. Copy the words exactly into dayLabel and return date null. They depend on the day the screenshot was taken, which is not necessarily today — the app asks and resolves them itself. Guessing here puts whole conversations on the wrong day.
 - A day and month without a year ("14 July", "Jul 14", "14/07") → that date in the current year, unless that would be in the future, in which case the previous year.
 - A full date ("14 July 2026", "14/07/2026", "07/14/2026") → exactly that. Assume day/month order for Irish and UK formats unless the number order makes that impossible.
 - A timestamp alone with no day divider above it → the session belongs to the same day as the divider above it.
-Only return null for a session's date if there is genuinely no divider, no timestamp and no other day information anywhere above it. Do not return null merely because a divider omits the year — work it out.
+Return null for a session's date when its only day information is relative ("Today", "Yesterday", a weekday), or when there is genuinely none. Do not return null merely because a printed date omits the year — work the year out.
 
 Preserve chronological order throughout. Do not invent anything. Respond with the JSON object only.`;
 
@@ -3414,7 +3412,12 @@ function consolidateDateEvents(events, sessions, fallbackAnchor) {
   const withDates = (events || []).filter(Boolean).map(ev => {
     const anchor = anchorDateForPanel(sessions, ev.panel) || fallbackAnchor || null;
     const retrospective = ev.status === 'happened' || ev.status === 'cancelled';
-    const resolvedDate = ev.date || resolveDayText(ev.dayText, anchor, retrospective ? 'past' : 'future') || '';
+    // "Tomorrow", "Saturday", "tonight" mean something only against the day
+    // they were said — the session's date, which the app now owns. The reader's
+    // own date for them is a guess from the day of the import, so it gives way.
+    const fromWords = ev.dayText ? resolveDayText(ev.dayText, anchor, retrospective ? 'past' : 'future') : '';
+    const printed = ev.date && (!ev.dayText || ['absolute', 'daymonth'].includes(labelKind(ev.dayText)));
+    const resolvedDate = (printed ? ev.date : (fromWords || ev.date)) || '';
     return { ...ev, resolvedDate };
   });
 
@@ -3668,8 +3671,8 @@ async function extractChatPayload(files, onProgress) {
     const today = new Date(TODAY() + 'T00:00:00');
     const dated = CONVERSATION_EXTRACT_PROMPT + '\n\nToday is '
       + today.toLocaleDateString('en-IE', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
-      + ' (' + TODAY() + '). Use it only to resolve relative dividers such as "Today" or a weekday name. '
-      + 'Never date a session as today unless a divider actually says so — if you cannot tell, return null and leave it.';
+      + ' (' + TODAY() + '). Use it ONLY to work out the year of a printed date that omits one. '
+      + 'Never use it for "Today", "Yesterday" or weekday dividers — those sessions get date null; the screenshot may not have been taken today.';
     let fields;
     try {
       fields = await extractFromScreenshotWithDates(file, dated, 8000, mergeChatResults, onProgress,
@@ -3878,6 +3881,18 @@ function datedSessions(sessions, fallbackDate, markers) {
   const list = (sessions || []).filter(Boolean).map(ses => ({ ...ses }));
   const marks = (markers || []).filter(m => m && m.date);
 
+  // 0. Once the capture date is confirmed, a date the reader filled in is kept
+  //    only when the session's own divider prints a date. Anything else — a
+  //    "Today", a "Yesterday", or no divider at all — the reader could only have
+  //    guessed against the day of the import, and the screenshot may be older.
+  //    That guess was overriding his answer and filing yesterday's chat as today.
+  if (fallbackDate) {
+    list.forEach(ses => {
+      const kind = labelKind(ses.dayLabel);
+      if (ses.date && kind !== 'absolute' && kind !== 'daymonth') ses.date = null;
+    });
+  }
+
   // 1. Trust an explicit date, and any label carrying a year.
   list.forEach(ses => {
     if (!ses.date && labelIsAbsolute(ses.dayLabel)) ses.date = parseDayLabel(ses.dayLabel, TODAY());
@@ -3983,6 +3998,37 @@ function mergeSessions(existingDays, incoming, knownKeys) {
     .map(d => ({ ...d, summary: (d.summaries || []).join(' ') }))
     .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   return { days, addedFacts, addedPoints, dropped };
+}
+
+// Move everything logged under one day to another — for a chat that was filed
+// on the wrong day. Merges into the target day if one exists, nothing lost and
+// nothing doubled.
+function moveConversationDay(days, fromDate, toDate) {
+  if (!fromDate || !toDate || fromDate === toDate) return days || [];
+  const list = (days || []).map(d => ({ ...d }));
+  const src = list.find(d => d.date === fromDate);
+  if (!src) return list;
+  const rest = list.filter(d => d !== src);
+  const moved = { ...src, date: toDate, points: (src.points || []).map(p => ({ ...p, date: toDate })) };
+  const tgt = rest.find(d => d.date === toDate);
+  if (!tgt) return [...rest, moved].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const union = (a, b, key) => {
+    const out = [...(a || [])];
+    (b || []).forEach(x => { if (!out.some(y => key(y) === key(x))) out.push(x); });
+    return out;
+  };
+  const sums = d => d.summaries || (d.summary ? [d.summary] : []);
+  const merged = {
+    ...tgt,
+    summaries: union(sums(tgt), sums(moved), normaliseMsg),
+    facts: union(tgt.facts, moved.facts, normaliseMsg),
+    sheShared: union(tgt.sheShared, moved.sheShared, normaliseMsg),
+    iShared: union(tgt.iShared, moved.iShared, normaliseMsg),
+    agreed: union(tgt.agreed, moved.agreed, normaliseMsg),
+    points: union(tgt.points, moved.points, pointKey),
+  };
+  merged.summary = merged.summaries.join(' ');
+  return rest.map(d => (d === tgt ? merged : d)).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 }
 
 // The flat point list is still what dedupe and the coach read work from.
@@ -5606,12 +5652,20 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.7.0';
+const APP_VERSION = '3.7.1';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '3.7.1', date: '2026-12-02', changes: [
+      ['fixed', 'Chats were filed on the wrong day when the screenshot was taken on an earlier day than the import: the chat reader turned "Today" and "Yesterday" into dates using the day of the import, and that guess overrode the date you confirmed. The app now dates every "Today", "Yesterday" and weekday divider itself, from the day the screenshot was taken, and only keeps a date from the reader when it is printed in the chat'],
+      ['fixed', 'Plans mentioned in a chat ("tomorrow", "Saturday") are worked out from the day they were said, not from the day of the import'],
+      ['fixed', 'For a chat that creates a new person, the match date now follows your answer to the date question'],
+      ['added', '"Wrong day?" on each day of the chat timeline moves everything logged that day to the right date, combining with anything already there without doubling up. Last contact follows'],
+    ],
+  },
   {
     version: '3.7.0', date: '2026-12-02', changes: [
       ['added', 'Encryption for synced data and backups. In Settings → Sync, choose a passphrase and the app locks your data before it leaves the device: the copy on GitHub and any exported backup can only be opened with that passphrase. The passphrase is never stored or sent anywhere'],
@@ -7290,6 +7344,21 @@ function RelationshipTracker() {
     return record.id;
   }
 
+  // A chat filed on the wrong day (screenshot taken one day, imported the next)
+  // moves as a whole: its summary, facts and lines go to the right day, and
+  // "last contact" follows.
+  async function moveChatDay(fromDate, toDate) {
+    if (!selected || !fromDate || !toDate || fromDate === toDate) return;
+    const days = moveConversationDay(selected.conversationDays, fromDate, toDate);
+    const latest = [...days.map(d => d.date), ...(selected.contactLog || []).map(c => c.date)]
+      .filter(Boolean).sort().slice(-1)[0] || selected.lastContact;
+    await persist(peopleRef.current.map(p => p.id === selected.id
+      ? { ...p, conversationDays: days, conversationLog: flattenDays(days), lastContact: latest }
+      : p));
+    setNotice('Moved the chat from ' + formatDayLabel(fromDate) + ' to ' + formatDayLabel(toDate)
+      + '. Refresh the coach read to bring it up to date.');
+  }
+
   async function deleteConversationEntry(entryId) {
     if (!selected) return;
     const days = (selected.conversationDays || []).map(d => ({
@@ -7817,6 +7886,7 @@ function RelationshipTracker() {
             summary={selected.chatSummary || ''}
             chronology={buildChronology(selected)}
             onAddFiles={addConversationFromFiles}
+            onMoveDay={moveChatDay}
             onDelete={(id) => askConfirm({
               title: 'Delete this line?',
               body: 'One line of the conversation record is removed.',
@@ -9775,9 +9845,10 @@ function readPercent(progress) {
   return 8;
 }
 
-function ConversationSection({ chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes }) {
+function ConversationSection({ chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes, onMoveDay }) {
   const items = chronology || [];
   const [busy, setBusy] = useState(false);
+  const [moving, setMoving] = useState(null);     // { from, to } while a day is being re-dated
   const [err, setErr] = useState('');
   const [openDetail, setOpenDetail] = useState({});
   const inputRef = React.useRef(null);
@@ -9903,12 +9974,33 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
                         {item.date ? formatDayLabel(item.date) : 'Undated'}
                         <span className="font-normal text-stone-400"> · messages</span>
                       </span>
-                      {isLatest && (
-                        <span className="text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5">
-                          Most recent
-                        </span>
-                      )}
+                      <div className="flex items-center gap-1.5">
+                        {isLatest && (
+                          <span className="text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5">
+                            Most recent
+                          </span>
+                        )}
+                        {onMoveDay && item.date && !(moving && moving.from === item.date) && (
+                          <button onClick={() => setMoving({ from: item.date, to: shiftDate(item.date, -1) })}
+                            className="text-[11px] text-stone-500 underline hover:text-stone-900">Wrong day?</button>
+                        )}
+                      </div>
                     </div>
+                    {moving && moving.from === item.date && (
+                      <div className="mb-2 border border-stone-200 bg-white rounded-md p-2" data-move-day>
+                        <p className="text-xs text-stone-600 mb-1.5">Move everything from {formatDayLabel(item.date)} to:</p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input type="date" value={moving.to} max={TODAY()} aria-label="Move to date"
+                            onChange={e => setMoving(m => ({ ...m, to: e.target.value }))}
+                            className="border border-stone-300 rounded-md px-2 py-1 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
+                          <button disabled={!moving.to || moving.to === moving.from}
+                            onClick={async () => { const m = moving; setMoving(null); await onMoveDay(m.from, m.to); }}
+                            className="text-xs bg-stone-900 text-white rounded px-2.5 py-1 disabled:opacity-50">Move</button>
+                          <button onClick={() => setMoving(null)} className="text-xs text-stone-500 px-1.5 py-1">Cancel</button>
+                        </div>
+                        <p className="text-[11px] text-stone-400 mt-1">If that day already has messages, the two are combined.</p>
+                      </div>
+                    )}
 
                     {item.day.summary && <p className="text-sm text-stone-800">{item.day.summary}</p>}
 
@@ -10631,6 +10723,11 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
 
 // ---------- Bulk chat import (from the home screen) ----------
 
+// The match date the import dialog offers before the date question is answered.
+function p0First(p) {
+  return (p && (p.matchedDate || (p.dateRange && p.dateRange.first))) || TODAY();
+}
+
 function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFiles, onConsumedFiles, knownChannels }) {
   const [phase, setPhase] = useState('upload'); // upload | loading | review | error
   const [progress, setProgress] = useState('');
@@ -10663,7 +10760,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
       setNewName(p.contactName || '');
       const app = isDatingApp(p.appName) ? canonicalApp(p.appName) : '';
       setNewOrigin({ ...emptyOrigin(), how: app ? 'app' : '', app });
-      setNewDateMet(p.matchedDate || (p.dateRange && p.dateRange.first) || TODAY());
+      setNewDateMet(p0First(p));
       setDateValue(/yesterday/i.test(anchorLabel(p.relativeLabels || []).label) ? shiftDate(TODAY(), -1) : TODAY());
       setPhase('review');
     } catch (err) {
@@ -10711,7 +10808,16 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
     let label = '';
     if (mode === 'new') {
       if (!newName.trim()) { setErrMsg('Give her a name first.'); return; }
-      targetId = await onCreatePerson(newName.trim(), payload, { origin: newOrigin, dateMet: newDateMet });
+      // The default match date came from a preview made before the date
+      // question was answered; redo it with his answer unless he changed it.
+      let dateMet = newDateMet;
+      const previewFirst = p0First(payload);
+      if (payload.needsDate && dateMet === previewFirst) {
+        const cap = captureFromLabel(anchorLabel(payload.relativeLabels || []).label, dateValue);
+        const range = sessionDateRange(datedSessions(payload.sessions, cap, reanchorMarkers(payload.dateMarkers, cap)));
+        if (range) dateMet = payload.matchedDate || range.first;
+      }
+      targetId = await onCreatePerson(newName.trim(), payload, { origin: newOrigin, dateMet });
       label = newName.trim() + ' (new)';
     } else {
       if (!targetId) { setErrMsg('Pick who this chat is with.'); return; }
@@ -12231,7 +12337,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-02 12:36 GMT';
+const BUILD_STAMP = '2026-12-02 16:34 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -14196,12 +14302,12 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
   {
     "panel": integer — the panel number this session begins in.
     "dayLabel": string or null (the divider exactly as printed above this session, e.g. "Today", "14 July"),
-    "date": string or null (YYYY-MM-DD. RESOLVE THE DIVIDER — see the dating rules below. Null only if this session has no day information of any kind above it.),
+    "date": string or null (YYYY-MM-DD, ONLY when the date itself is printed — a divider or timestamp with a day and month. For "Today", "Yesterday", "Tonight" or a weekday name with no number, return null: the app works those out from when the screenshot was taken, which you cannot see.),
     "summary": string — ONE short sentence, addressed to you, on what this exchange amounted to and how it went. Under 25 words. Always "you" and "she" — never "he", "him", "the user", or your name. Example: "You suggested Saturday and she said yes without hesitating." Not a transcript, not a list of topics.
     "facts": array of short strings — the things worth remembering: what she revealed about her life, work, family, plans or opinions; anything agreed, arranged or declined; questions left unanswered. Concrete only. Leave OUT greetings, weather, "how was your day", compliments and other small talk. Empty array if the session was pure small talk.
     "points": array of {"from": "she" or "me", "point": string, "timeLabel": string or null} — the underlying chronology, one condensed line per meaningful exchange of about 8-15 words, in order. AT MOST 8 PER SESSION: if the day ran longer than that, keep the 8 that matter and let the summary and facts carry the rest. Never let this array make your reply so long that it gets cut off — the summary and facts matter more than the points.
   }
-"dateEvents": array of objects {"panel": integer (which panel this was discussed in — needed to work out what "Saturday" or "today" actually meant AT THAT POINT in the conversation, which may be a different day from where the chat ends), "date": string or null (YYYY-MM-DD if determinable), "dayText": string or null, "timeText": string or null, "venue": string or null, "activity": string or null, "status": "proposed" or "agreed" or "happened" or "cancelled", "proposedBy": "she" or "me" or null} — every meeting between them the chat discusses. Only where a day, a place or a specific activity is named; never from vague talk of meeting sometime. The SAME plan discussed more than once (proposed, then confirmed, then maybe changed) is still one dateEvent per distinct real occasion — do not report the same meetup twice just because it came up in more than one message.
+"dateEvents": array of objects {"panel": integer (which panel this was discussed in — needed to work out what "Saturday" or "today" actually meant AT THAT POINT in the conversation, which may be a different day from where the chat ends), "date": string or null (YYYY-MM-DD ONLY if a calendar date is written, e.g. "the 14th of December". For "tomorrow", "tonight", "Saturday", "next week" return null and put the words in dayText — the app resolves them from the day the message was sent), "dayText": string or null, "timeText": string or null, "venue": string or null, "activity": string or null, "status": "proposed" or "agreed" or "happened" or "cancelled", "proposedBy": "she" or "me" or null} — every meeting between them the chat discusses. Only where a day, a place or a specific activity is named; never from vague talk of meeting sometime. The SAME plan discussed more than once (proposed, then confirmed, then maybe changed) is still one dateEvent per distinct real occasion — do not report the same meetup twice just because it came up in more than one message.
 "summary": string — two or three sentences addressed to him on where the whole conversation stands: tone, momentum, anything agreed or left open. Second person throughout.
 "phoneNumbers": array of strings.
 }
@@ -14215,17 +14321,15 @@ If you can see only one date in the whole image, that is still enough: anchor ev
 
 THIS CHAT MAY BE OLD. He is building a historical record and may import a conversation from months or years ago. Do not assume it is recent:
 - If any divider or timestamp carries a year, use that year for the whole screenshot unless another year is shown.
-- Resolve a relative divider ("Yesterday", "Monday") against the nearest ABSOLUTE date in the same image, not against today's date. "Monday" sitting between "14 July 2024" and "20 July 2024" is 15 July 2024.
-- Only fall back to today's date when the image carries no absolute date anywhere.
+- Leave relative dividers ("Yesterday", "Monday") undated, as below — the app places them using the printed dates around them and the capture date.
 Report what you found in "dateEvidence" so it can be checked.
 
-RESOLVING DATES. You are told today's date below. Chat apps write dividers in several styles and you must convert every one of them to YYYY-MM-DD:
-- "Today" → today's date. "Yesterday" → the day before.
-- A weekday alone ("Monday", "Sat") → the most recent such weekday on or before today.
+RESOLVING DATES. Chat apps write dividers in several styles:
+- "Today", "Yesterday", "Tonight", or a weekday alone ("Monday", "Sat"): DO NOT convert these. Copy the words exactly into dayLabel and return date null. They depend on the day the screenshot was taken, which is not necessarily today — the app asks and resolves them itself. Guessing here puts whole conversations on the wrong day.
 - A day and month without a year ("14 July", "Jul 14", "14/07") → that date in the current year, unless that would be in the future, in which case the previous year.
 - A full date ("14 July 2026", "14/07/2026", "07/14/2026") → exactly that. Assume day/month order for Irish and UK formats unless the number order makes that impossible.
 - A timestamp alone with no day divider above it → the session belongs to the same day as the divider above it.
-Only return null for a session's date if there is genuinely no divider, no timestamp and no other day information anywhere above it. Do not return null merely because a divider omits the year — work it out.
+Return null for a session's date when its only day information is relative ("Today", "Yesterday", a weekday), or when there is genuinely none. Do not return null merely because a printed date omits the year — work the year out.
 
 Preserve chronological order throughout. Do not invent anything. Respond with the JSON object only.`;
 function loadImageEl(file) {
@@ -15616,7 +15720,12 @@ function consolidateDateEvents(events, sessions, fallbackAnchor) {
   const withDates = (events || []).filter(Boolean).map(ev => {
     const anchor = anchorDateForPanel(sessions, ev.panel) || fallbackAnchor || null;
     const retrospective = ev.status === 'happened' || ev.status === 'cancelled';
-    const resolvedDate = ev.date || resolveDayText(ev.dayText, anchor, retrospective ? 'past' : 'future') || '';
+    // "Tomorrow", "Saturday", "tonight" mean something only against the day
+    // they were said — the session's date, which the app now owns. The reader's
+    // own date for them is a guess from the day of the import, so it gives way.
+    const fromWords = ev.dayText ? resolveDayText(ev.dayText, anchor, retrospective ? 'past' : 'future') : '';
+    const printed = ev.date && (!ev.dayText || ['absolute', 'daymonth'].includes(labelKind(ev.dayText)));
+    const resolvedDate = (printed ? ev.date : fromWords || ev.date) || '';
     return {
       ...ev,
       resolvedDate
@@ -15961,7 +16070,7 @@ async function extractChatPayload(files, onProgress) {
       day: 'numeric',
       month: 'long',
       year: 'numeric'
-    }) + ' (' + TODAY() + '). Use it only to resolve relative dividers such as "Today" or a weekday name. ' + 'Never date a session as today unless a divider actually says so — if you cannot tell, return null and leave it.';
+    }) + ' (' + TODAY() + '). Use it ONLY to work out the year of a printed date that omits one. ' + 'Never use it for "Today", "Yesterday" or weekday dividers — those sessions get date null; the screenshot may not have been taken today.';
     let fields;
     try {
       fields = await extractFromScreenshotWithDates(file, dated, 8000, mergeChatResults, onProgress, w => imageWarnings.push(w), m => {
@@ -16182,6 +16291,18 @@ function datedSessions(sessions, fallbackDate, markers) {
   }));
   const marks = (markers || []).filter(m => m && m.date);
 
+  // 0. Once the capture date is confirmed, a date the reader filled in is kept
+  //    only when the session's own divider prints a date. Anything else — a
+  //    "Today", a "Yesterday", or no divider at all — the reader could only have
+  //    guessed against the day of the import, and the screenshot may be older.
+  //    That guess was overriding his answer and filing yesterday's chat as today.
+  if (fallbackDate) {
+    list.forEach(ses => {
+      const kind = labelKind(ses.dayLabel);
+      if (ses.date && kind !== 'absolute' && kind !== 'daymonth') ses.date = null;
+    });
+  }
+
   // 1. Trust an explicit date, and any label carrying a year.
   list.forEach(ses => {
     if (!ses.date && labelIsAbsolute(ses.dayLabel)) ses.date = parseDayLabel(ses.dayLabel, TODAY());
@@ -16321,6 +16442,48 @@ function mergeSessions(existingDays, incoming, knownKeys) {
     addedPoints,
     dropped
   };
+}
+
+// Move everything logged under one day to another — for a chat that was filed
+// on the wrong day. Merges into the target day if one exists, nothing lost and
+// nothing doubled.
+function moveConversationDay(days, fromDate, toDate) {
+  if (!fromDate || !toDate || fromDate === toDate) return days || [];
+  const list = (days || []).map(d => ({
+    ...d
+  }));
+  const src = list.find(d => d.date === fromDate);
+  if (!src) return list;
+  const rest = list.filter(d => d !== src);
+  const moved = {
+    ...src,
+    date: toDate,
+    points: (src.points || []).map(p => ({
+      ...p,
+      date: toDate
+    }))
+  };
+  const tgt = rest.find(d => d.date === toDate);
+  if (!tgt) return [...rest, moved].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const union = (a, b, key) => {
+    const out = [...(a || [])];
+    (b || []).forEach(x => {
+      if (!out.some(y => key(y) === key(x))) out.push(x);
+    });
+    return out;
+  };
+  const sums = d => d.summaries || (d.summary ? [d.summary] : []);
+  const merged = {
+    ...tgt,
+    summaries: union(sums(tgt), sums(moved), normaliseMsg),
+    facts: union(tgt.facts, moved.facts, normaliseMsg),
+    sheShared: union(tgt.sheShared, moved.sheShared, normaliseMsg),
+    iShared: union(tgt.iShared, moved.iShared, normaliseMsg),
+    agreed: union(tgt.agreed, moved.agreed, normaliseMsg),
+    points: union(tgt.points, moved.points, pointKey)
+  };
+  merged.summary = merged.summaries.join(' ');
+  return rest.map(d => d === tgt ? merged : d).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 }
 
 // The flat point list is still what dedupe and the coach read work from.
@@ -18013,12 +18176,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.7.0';
+const APP_VERSION = '3.7.1';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '3.7.1',
+  date: '2026-12-02',
+  changes: [['fixed', 'Chats were filed on the wrong day when the screenshot was taken on an earlier day than the import: the chat reader turned "Today" and "Yesterday" into dates using the day of the import, and that guess overrode the date you confirmed. The app now dates every "Today", "Yesterday" and weekday divider itself, from the day the screenshot was taken, and only keeps a date from the reader when it is printed in the chat'], ['fixed', 'Plans mentioned in a chat ("tomorrow", "Saturday") are worked out from the day they were said, not from the day of the import'], ['fixed', 'For a chat that creates a new person, the match date now follows your answer to the date question'], ['added', '"Wrong day?" on each day of the chat timeline moves everything logged that day to the right date, combining with anything already there without doubling up. Last contact follows']]
+}, {
   version: '3.7.0',
   date: '2026-12-02',
   changes: [['added', 'Encryption for synced data and backups. In Settings → Sync, choose a passphrase and the app locks your data before it leaves the device: the copy on GitHub and any exported backup can only be opened with that passphrase. The passphrase is never stored or sent anywhere'], ['added', 'Switching over is one step from one device. It makes a new encrypted Gist, checks it opens, then empties the old readable Gist and leaves a pointer so your other devices find the new one and ask for the passphrase once'], ['added', 'A button to permanently delete the old unencrypted Gist, including the earlier versions GitHub keeps'], ['fixed', 'The sync help text said the Gist was private and only your token could reach it. A secret Gist can be read by anyone with its link; it now says so']]
@@ -19638,6 +19805,22 @@ function RelationshipTracker() {
     await persist([record, ...peopleRef.current]);
     return record.id;
   }
+
+  // A chat filed on the wrong day (screenshot taken one day, imported the next)
+  // moves as a whole: its summary, facts and lines go to the right day, and
+  // "last contact" follows.
+  async function moveChatDay(fromDate, toDate) {
+    if (!selected || !fromDate || !toDate || fromDate === toDate) return;
+    const days = moveConversationDay(selected.conversationDays, fromDate, toDate);
+    const latest = [...days.map(d => d.date), ...(selected.contactLog || []).map(c => c.date)].filter(Boolean).sort().slice(-1)[0] || selected.lastContact;
+    await persist(peopleRef.current.map(p => p.id === selected.id ? {
+      ...p,
+      conversationDays: days,
+      conversationLog: flattenDays(days),
+      lastContact: latest
+    } : p));
+    setNotice('Moved the chat from ' + formatDayLabel(fromDate) + ' to ' + formatDayLabel(toDate) + '. Refresh the coach read to bring it up to date.');
+  }
   async function deleteConversationEntry(entryId) {
     if (!selected) return;
     const days = (selected.conversationDays || []).map(d => ({
@@ -20164,6 +20347,7 @@ function RelationshipTracker() {
       summary: selected.chatSummary || '',
       chronology: buildChronology(selected),
       onAddFiles: addConversationFromFiles,
+      onMoveDay: moveChatDay,
       onDelete: id => askConfirm({
         title: 'Delete this line?',
         body: 'One line of the conversation record is removed.',
@@ -22587,10 +22771,12 @@ function ConversationSection({
   onEditContact,
   needsSummary,
   onSummarise,
-  dateNotes
+  dateNotes,
+  onMoveDay
 }) {
   const items = chronology || [];
   const [busy, setBusy] = useState(false);
+  const [moving, setMoving] = useState(null); // { from, to } while a day is being re-dated
   const [err, setErr] = useState('');
   const [openDetail, setOpenDetail] = useState({});
   const inputRef = React.useRef(null);
@@ -22710,9 +22896,47 @@ function ConversationSection({
       className: "text-xs font-semibold text-stone-700"
     }, item.date ? formatDayLabel(item.date) : 'Undated', /*#__PURE__*/React.createElement("span", {
       className: "font-normal text-stone-400"
-    }, " · messages")), isLatest && /*#__PURE__*/React.createElement("span", {
+    }, " · messages")), /*#__PURE__*/React.createElement("div", {
+      className: "flex items-center gap-1.5"
+    }, isLatest && /*#__PURE__*/React.createElement("span", {
       className: "text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5"
-    }, "Most recent")), item.day.summary && /*#__PURE__*/React.createElement("p", {
+    }, "Most recent"), onMoveDay && item.date && !(moving && moving.from === item.date) && /*#__PURE__*/React.createElement("button", {
+      onClick: () => setMoving({
+        from: item.date,
+        to: shiftDate(item.date, -1)
+      }),
+      className: "text-[11px] text-stone-500 underline hover:text-stone-900"
+    }, "Wrong day?"))), moving && moving.from === item.date && /*#__PURE__*/React.createElement("div", {
+      className: "mb-2 border border-stone-200 bg-white rounded-md p-2",
+      "data-move-day": true
+    }, /*#__PURE__*/React.createElement("p", {
+      className: "text-xs text-stone-600 mb-1.5"
+    }, "Move everything from ", formatDayLabel(item.date), " to:"), /*#__PURE__*/React.createElement("div", {
+      className: "flex flex-wrap items-center gap-1.5"
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "date",
+      value: moving.to,
+      max: TODAY(),
+      "aria-label": "Move to date",
+      onChange: e => setMoving(m => ({
+        ...m,
+        to: e.target.value
+      })),
+      className: "border border-stone-300 rounded-md px-2 py-1 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
+    }), /*#__PURE__*/React.createElement("button", {
+      disabled: !moving.to || moving.to === moving.from,
+      onClick: async () => {
+        const m = moving;
+        setMoving(null);
+        await onMoveDay(m.from, m.to);
+      },
+      className: "text-xs bg-stone-900 text-white rounded px-2.5 py-1 disabled:opacity-50"
+    }, "Move"), /*#__PURE__*/React.createElement("button", {
+      onClick: () => setMoving(null),
+      className: "text-xs text-stone-500 px-1.5 py-1"
+    }, "Cancel")), /*#__PURE__*/React.createElement("p", {
+      className: "text-[11px] text-stone-400 mt-1"
+    }, "If that day already has messages, the two are combined.")), item.day.summary && /*#__PURE__*/React.createElement("p", {
       className: "text-sm text-stone-800"
     }, item.day.summary), (() => {
       const legacy = (item.day.facts || []).filter(f => !(item.day.sheShared || []).includes(f) && !(item.day.iShared || []).includes(f) && !(item.day.agreed || []).includes(f));
@@ -23528,6 +23752,10 @@ function ProfileImportModal({
 
 // ---------- Bulk chat import (from the home screen) ----------
 
+// The match date the import dialog offers before the date question is answered.
+function p0First(p) {
+  return p && (p.matchedDate || p.dateRange && p.dateRange.first) || TODAY();
+}
 function ChatImportModal({
   people,
   onCommit,
@@ -23574,7 +23802,7 @@ function ChatImportModal({
         how: app ? 'app' : '',
         app
       });
-      setNewDateMet(p.matchedDate || p.dateRange && p.dateRange.first || TODAY());
+      setNewDateMet(p0First(p));
       setDateValue(/yesterday/i.test(anchorLabel(p.relativeLabels || []).label) ? shiftDate(TODAY(), -1) : TODAY());
       setPhase('review');
     } catch (err) {
@@ -23622,9 +23850,18 @@ function ChatImportModal({
         setErrMsg('Give her a name first.');
         return;
       }
+      // The default match date came from a preview made before the date
+      // question was answered; redo it with his answer unless he changed it.
+      let dateMet = newDateMet;
+      const previewFirst = p0First(payload);
+      if (payload.needsDate && dateMet === previewFirst) {
+        const cap = captureFromLabel(anchorLabel(payload.relativeLabels || []).label, dateValue);
+        const range = sessionDateRange(datedSessions(payload.sessions, cap, reanchorMarkers(payload.dateMarkers, cap)));
+        if (range) dateMet = payload.matchedDate || range.first;
+      }
       targetId = await onCreatePerson(newName.trim(), payload, {
         origin: newOrigin,
-        dateMet: newDateMet
+        dateMet
       });
       label = newName.trim() + ' (new)';
     } else {
