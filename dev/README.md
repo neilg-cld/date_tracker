@@ -30,6 +30,8 @@ seeded structured textures — never flat fills or per-pixel noise).
 | File | Covers |
 |---|---|
 | `smoke.js` | The app boots with no errors |
+| `tests/crypto.test.js` | Encryption core: seals and opens, refuses wrong passphrases and tampering |
+| `tests/encryption.test.js` | Encrypted sync across devices against a simulated GitHub with full Gist history; backups |
 | `tests/dedup.test.js` | A chat mention of a logged date updates it, never duplicates it |
 | `tests/panel.test.js` | Home headline block and stage chart |
 | `tests/refine.test.js` | Photo edge snapping on page, grid, full-bleed, dark mode and Bumble layouts |
@@ -41,6 +43,8 @@ confirming the test fails.
 
 ## Environment notes
 
+- jsdom has no Web Crypto `subtle` or CompressionStream: the harness plugs in
+  Node's real implementations (never a fake).
 - jsdom 27+ needs `@napi-rs/canvas` for images and canvas (the `canvas`
   package is used directly by the tests to draw fixtures).
 - Node 22's `navigator` is getter-only: the harness uses `Object.defineProperty`.

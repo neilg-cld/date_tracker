@@ -20,6 +20,7 @@
 .opacity-40{opacity:.4}.bg-stone-300{--tw-bg-opacity:1;background-color:rgb(214 211 209/var(--tw-bg-opacity,1))}.bg-stone-50\/50{background-color:rgb(250 250 249/.5)}.border-stone-400{--tw-border-opacity:1;border-color:rgb(168 162 158/var(--tw-border-opacity,1))}.border-sky-200{--tw-border-opacity:1;border-color:rgb(186 230 253/var(--tw-border-opacity,1))}.bg-red-600{--tw-bg-opacity:1;background-color:rgb(220 38 38/var(--tw-bg-opacity,1))}.bg-emerald-600{--tw-bg-opacity:1;background-color:rgb(5 150 105/var(--tw-bg-opacity,1))}
 .inset-x-1{left:.25rem;right:.25rem}.pb-3{padding-bottom:.75rem}
 .italic{font-style:italic}
+.pr-14{padding-right:3.5rem}.right-2{right:.5rem}.top-2{top:.5rem}
 .hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255/var(--tw-text-opacity,1))}.pb-2\.5{padding-bottom:.625rem}
 .pr-2\.5{padding-right:.625rem}
 .ml-1\.5{margin-left:.375rem}
@@ -595,13 +596,211 @@ const Local = {
 // to land here last.
 const BUILD_STAMP = '__BUILD_STAMP__';
 
-// ---------- Cross-device sync (private GitHub Gist) ----------
-// The whole dataset is kept as one JSON file in a private Gist. A personal
-// access token with the "gist" permission is all it needs — no server, and the
-// Gist's own revision history doubles as versioned backups.
+// ---------- Encryption for anything that leaves this device ----------
+// Synced data and backups are locked with a passphrase before they leave the
+// phone, so the copy on GitHub (or a backup file) is unreadable without it.
+//
+// How it works, in plain terms:
+// - The passphrase is stretched into a 256-bit key with PBKDF2 (600,000 rounds
+//   of SHA-256), which makes guessing passphrases slow even with a fast computer.
+//   A random "salt" makes the key unique to this data store.
+// - The data is compressed, then sealed with AES-GCM. GCM also proves the data
+//   wasn't altered and tells us cleanly when a passphrase is wrong.
+// - A fresh random IV is used for every save, so no two saves look alike.
+// - The passphrase itself is never stored or sent anywhere. The derived key is
+//   remembered on this device only (in a form the page cannot read back out).
+//
+// Nothing here is home-made cryptography: it is the browser's built-in Web
+// Crypto implementation, used in the standard way.
+const ENC_FORMAT = 'spinning-plates-encrypted';
+const ENC_VERSION = 1;
+const ENC_KDF_ITERATIONS = 600000;
+const PASSPHRASE_MIN_LENGTH = 12;
+
+class SyncCryptoError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+function bytesToB64(bytes) {
+  let bin = '';
+  const CHUNK = 0x8000;   // spread in chunks: one huge apply() overflows the stack on big photo sets
+  for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  return btoa(bin);
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function randomBytes(n) {
+  const b = new Uint8Array(n);
+  crypto.getRandomValues(b);
+  return b;
+}
+
+// Gzip through the browser's CompressionStream when it has one. Photos are
+// stored as text, which compresses well, and that keeps the encrypted file
+// about the size of today's unencrypted one.
+async function streamBytes(bytes, transform) {
+  const writer = transform.writable.getWriter();
+  writer.write(bytes).catch(() => {});
+  writer.close().catch(() => {});
+  const reader = transform.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); total += value.length;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  chunks.forEach(c => { out.set(c, off); off += c.length; });
+  return out;
+}
+
+const canCompress = () => typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+
+function cryptoAvailable() {
+  return typeof crypto !== 'undefined' && !!crypto.subtle && typeof crypto.getRandomValues === 'function';
+}
+
+async function deriveSyncKey(passphrase, salt) {
+  if (!cryptoAvailable()) throw new SyncCryptoError('NO_CRYPTO', 'This browser cannot encrypt. Open the app over https in Chrome.');
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: ENC_KDF_ITERATIONS, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,                       // not extractable: the page itself cannot read the key back out
+    ['encrypt', 'decrypt'],
+  );
+}
+
+function isEncryptedEnvelope(x) {
+  return !!x && typeof x === 'object' && x.format === ENC_FORMAT;
+}
+
+// Lock an object up. Returns the envelope that is stored or saved: only the
+// salt, the IV and the sealed data — nothing readable about what is inside.
+async function sealData(obj, key, salt) {
+  let bytes = new TextEncoder().encode(JSON.stringify(obj));
+  const zip = canCompress() ? 'gzip' : 'none';
+  if (zip === 'gzip') bytes = await streamBytes(bytes, new CompressionStream('gzip'));
+  const iv = randomBytes(12);
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes));
+  return {
+    format: ENC_FORMAT,
+    v: ENC_VERSION,
+    kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: ENC_KDF_ITERATIONS, salt: bytesToB64(salt) },
+    cipher: { name: 'AES-GCM', iv: bytesToB64(iv) },
+    zip,
+    data: bytesToB64(sealed),
+  };
+}
+
+async function openData(envelope, key) {
+  if (!isEncryptedEnvelope(envelope)) throw new SyncCryptoError('NOT_ENCRYPTED', 'That data is not encrypted.');
+  if (envelope.v > ENC_VERSION) throw new SyncCryptoError('TOO_NEW', 'This was saved by a newer version of the app. Update this device first.');
+  let bytes;
+  try {
+    bytes = new Uint8Array(await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: b64ToBytes(envelope.cipher.iv) }, key, b64ToBytes(envelope.data)));
+  } catch (e) {
+    // GCM refuses to open with the wrong key, and refuses data that was altered.
+    throw new SyncCryptoError('WRONG_PASSPHRASE', 'That passphrase does not unlock this data.');
+  }
+  if (envelope.zip === 'gzip') {
+    if (!canCompress()) throw new SyncCryptoError('NO_CRYPTO', 'This browser cannot unpack the data. Update Chrome.');
+    bytes = await streamBytes(bytes, new DecompressionStream('gzip'));
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+// The salt that belongs to an envelope, as bytes.
+function envelopeSalt(envelope) {
+  return b64ToBytes(envelope.kdf.salt);
+}
+
+// Unlock an envelope from a passphrase typed in now.
+async function keyForEnvelope(envelope, passphrase) {
+  const salt = envelopeSalt(envelope);
+  const key = await deriveSyncKey(passphrase, salt);
+  await openData(envelope, key);   // proves the passphrase before anything relies on it
+  return { key, salt };
+}
+
+function passphraseProblem(p, confirm) {
+  const s = String(p || '');
+  if (s.length < PASSPHRASE_MIN_LENGTH) return 'Use at least ' + PASSPHRASE_MIN_LENGTH + ' characters — a short sentence works well.';
+  if (/^(.)\1+$/.test(s)) return 'That is one character repeated. Use a few real words.';
+  if (confirm !== undefined && s !== confirm) return 'The two entries do not match.';
+  return '';
+}
+
+// Where this device keeps the unlocked key between visits. IndexedDB can hold
+// the key object itself without it ever becoming readable text. Without
+// IndexedDB the key lives only until the app is closed.
+const SyncKeyStore = (() => {
+  let memo = null;            // { key, salt } for this session
+  const DB = 'spinning-plates-keys', STORE = 'k';
+  const hasIDB = () => typeof indexedDB !== 'undefined';
+  function db() {
+    return new Promise((res, rej) => {
+      const req = indexedDB.open(DB, 1);
+      req.onupgradeneeded = () => { req.result.createObjectStore(STORE); };
+      req.onsuccess = () => res(req.result);
+      req.onerror = () => rej(req.error);
+    });
+  }
+  function op(mode, fn) {
+    return db().then(d => new Promise((res, rej) => {
+      const r = fn(d.transaction(STORE, mode).objectStore(STORE));
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    }));
+  }
+  return {
+    async get() {
+      if (memo) return memo;
+      if (!hasIDB()) return null;
+      try {
+        const v = await op('readonly', s => s.get('sync'));
+        if (v && v.key && v.salt) memo = { key: v.key, salt: new Uint8Array(v.salt) };
+      } catch (e) { /* no stored key */ }
+      return memo;
+    },
+    async set(key, salt) {
+      memo = { key, salt };
+      if (!hasIDB()) return;
+      try { await op('readwrite', s => s.put({ key, salt: Array.from(salt) }, 'sync')); } catch (e) { /* memory only */ }
+    },
+    async clear() {
+      memo = null;
+      if (!hasIDB()) return;
+      try { await op('readwrite', s => s.delete('sync')); } catch (e) { /* nothing stored */ }
+    },
+  };
+})();
+
+// ---------- Cross-device sync (GitHub Gist) ----------
+// The whole dataset is kept as one file in a secret Gist. A personal access
+// token with the "gist" permission is all it needs — no server, and the Gist's
+// own revision history doubles as versioned backups.
+//
+// A secret Gist is NOT private: anyone who has its link can read it. So once
+// encryption is set up, the Gist only ever holds the sealed envelope (see
+// above), in a new Gist of its own. The old readable Gist is emptied and left
+// with a pointer to the new one, so other devices find their way across.
 
 const GIST_FILE = 'relationship-tracker-data.json';
 const GIST_TAG = 'Spinning Plates: private data store (do not edit by hand)';
+const GIST_FILE_ENC = 'spinning-plates-encrypted.json';
+const GIST_TAG_ENC = 'Spinning Plates: encrypted data store (do not edit by hand)';
+const MOVED_FORMAT = 'spinning-plates-moved';
 
 const Sync = {
   token() { return Local.get('rt:gh-token') || ''; },
@@ -617,11 +816,20 @@ const Sync = {
   markDirty() { Local.set('rt:unpushed', '1'); },
   clearDirty() { Local.remove('rt:unpushed'); },
   isDirty() { return Local.get('rt:unpushed') === '1'; },
+  // This device reads and writes the encrypted store.
+  encrypted() { return Local.get('rt:sync-encrypted') === '1'; },
+  setEncrypted(on) { if (on) Local.set('rt:sync-encrypted', '1'); else Local.remove('rt:sync-encrypted'); },
+  // The emptied readable Gist, kept until he deletes it.
+  oldGistId() { return Local.get('rt:old-gist-id') || ''; },
+  setOldGistId(id) { if (id) Local.set('rt:old-gist-id', id); else Local.remove('rt:old-gist-id'); },
   clear() {
     Local.remove('rt:gh-token');
     Local.remove('rt:gist-id');
     Local.remove('rt:last-pull');
     Local.remove('rt:unpushed');
+    Local.remove('rt:sync-encrypted');
+    Local.remove('rt:old-gist-id');
+    SyncKeyStore.clear();
   },
 };
 
@@ -637,10 +845,66 @@ async function ghFetch(path, options) {
       ...(options && options.headers),
     },
   });
-  if (res.status === 401) throw new Error('That token was rejected — check it was copied in full.');
-  if (res.status === 403) throw new Error('GitHub refused the request. The token may lack the "gist" permission.');
-  if (!res.ok) throw new Error('GitHub returned ' + res.status);
+  const fail = msg => { const e = new Error(msg); e.status = res.status; return e; };
+  if (res.status === 401) throw fail('That token was rejected — check it was copied in full.');
+  if (res.status === 403) throw fail('GitHub refused the request. The token may lack the "gist" permission.');
+  if (res.status === 404) throw fail('GitHub could not find the sync store.');
+  if (!res.ok) throw fail('GitHub returned ' + res.status);
+  if (res.status === 204) return null;
   return res.json();
+}
+
+// The data file inside a gist, read in full. Gists over ~1MB come back
+// truncated, with the complete copy at raw_url.
+async function readGistFile(gist) {
+  const files = (gist && gist.files) || {};
+  const file = files[GIST_FILE_ENC] || files[GIST_FILE];
+  if (!file) return null;
+  let content = file.content;
+  if (file.truncated && file.raw_url) {
+    const raw = await fetch(file.raw_url);
+    if (!raw.ok) throw new Error('Could not download the full sync file.');
+    content = await raw.text();
+  }
+  return content || null;
+}
+
+// Turn the stored text into data. Three shapes can be found:
+//  - the sealed envelope: opened with this device's key (or the passphrase is asked for);
+//  - the "moved" pointer left in the old Gist: followed by the caller;
+//  - plain readable JSON: from before encryption.
+async function parseSyncContent(content) {
+  const parsed = JSON.parse(content);
+  if (parsed && parsed.format === MOVED_FORMAT) {
+    throw Object.assign(new SyncCryptoError('MOVED', 'The sync store has moved.'), { movedTo: parsed.movedTo });
+  }
+  let payload = parsed;
+  if (isEncryptedEnvelope(parsed)) {
+    const k = await SyncKeyStore.get();
+    const need = () => Object.assign(new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is encrypted. Enter your passphrase to unlock it on this device.'), { envelope: parsed });
+    if (!k) throw need();
+    // A remembered key that no longer fits (the store was re-made with a new
+    // passphrase) is forgotten, and the passphrase asked for again.
+    if (bytesToB64(k.salt) !== parsed.kdf.salt) { await SyncKeyStore.clear(); throw need(); }
+    try { payload = await openData(parsed, k.key); }
+    catch (e) { if (e.code === 'WRONG_PASSPHRASE') { await SyncKeyStore.clear(); throw need(); } throw e; }
+  }
+  return {
+    updatedAt: payload.updatedAt || '',
+    device: payload.device || '',
+    people: Array.isArray(payload.people) ? payload.people.map(backfillPerson) : [],
+    encrypted: isEncryptedEnvelope(parsed),
+  };
+}
+
+// Find this account's store. The encrypted one wins whenever it exists.
+async function findSyncGist() {
+  const gists = await ghFetch('/gists?per_page=100');
+  const list = gists || [];
+  const enc = list.find(g => g.description === GIST_TAG_ENC || (g.files && g.files[GIST_FILE_ENC]));
+  if (enc) return { id: enc.id, encrypted: true };
+  const old = list.find(g => g.description === GIST_TAG || (g.files && g.files[GIST_FILE]));
+  return old ? { id: old.id, encrypted: false } : null;
 }
 
 // Find the app's existing gist for this account, or make one.
@@ -648,9 +912,8 @@ async function ghConnect() {
   const me = await ghFetch('/user');
   let id = Sync.gistId();
   if (!id) {
-    const gists = await ghFetch('/gists?per_page=100');
-    const found = (gists || []).find(g => g.description === GIST_TAG || (g.files && g.files[GIST_FILE]));
-    if (found) id = found.id;
+    const found = await findSyncGist();
+    if (found) { id = found.id; if (found.encrypted) Sync.setEncrypted(true); }
   }
   if (!id) {
     const created = await ghFetch('/gists', {
@@ -667,26 +930,40 @@ async function ghConnect() {
   return { login: me.login, gistId: id };
 }
 
-async function ghPull() {
+// Point this device at a different store (it moved, or the old one was deleted).
+function switchSyncGist(id, encrypted) {
+  Sync.save(Sync.token(), id);
+  if (encrypted) Sync.setEncrypted(true);
+  Sync.markPulled('');     // a new store: nothing from the old one counts as "already pulled"
+}
+
+async function ghPull(hops) {
   const id = Sync.gistId();
   if (!id) return null;
-  const gist = await ghFetch('/gists/' + id);
-  const file = gist.files && gist.files[GIST_FILE];
-  if (!file) return null;
-  let content = file.content;
-  // Gists over ~1MB come back truncated, with the full copy at raw_url.
-  if (file.truncated && file.raw_url) {
-    const raw = await fetch(file.raw_url);
-    if (!raw.ok) throw new Error('Could not download the full sync file.');
-    content = await raw.text();
+  const n = hops || 0;
+  let gist;
+  try {
+    gist = await ghFetch('/gists/' + id);
+  } catch (e) {
+    // The store this device knew was deleted (the old readable copy, most
+    // likely). Look for the account's current one and carry on there.
+    if (e.status === 404 && n < 2) {
+      const found = await findSyncGist();
+      if (found && found.id !== id) { switchSyncGist(found.id, found.encrypted); return ghPull(n + 1); }
+    }
+    throw e;
   }
+  const content = await readGistFile(gist);
   if (!content) return null;
-  const parsed = JSON.parse(content);
-  return {
-    updatedAt: parsed.updatedAt || '',
-    device: parsed.device || '',
-    people: Array.isArray(parsed.people) ? parsed.people.map(backfillPerson) : [],
-  };
+  try {
+    const remote = await parseSyncContent(content);
+    if (remote.encrypted && !Sync.encrypted()) Sync.setEncrypted(true);
+    return remote;
+  } catch (e) {
+    if (e.code === 'MOVED' && e.movedTo && n < 2) { switchSyncGist(e.movedTo, true); return ghPull(n + 1); }
+    if (e.code === 'NEED_PASSPHRASE') Sync.setEncrypted(true);
+    throw e;
+  }
 }
 
 // Every save to the Gist is a revision GitHub keeps. That is the safety net when
@@ -706,38 +983,145 @@ async function ghRevision(version) {
   const id = Sync.gistId();
   if (!id) throw new Error('Not connected to sync.');
   const gist = await ghFetch('/gists/' + id + '/' + version);
-  const file = gist.files && gist.files[GIST_FILE];
-  if (!file) throw new Error('That revision has no data file.');
-  let content = file.content;
-  if (file.truncated && file.raw_url) {
-    const raw = await fetch(file.raw_url);
-    if (!raw.ok) throw new Error('Could not download that revision.');
-    content = await raw.text();
+  const content = await readGistFile(gist);
+  if (!content) throw new Error('That revision has no data file.');
+  try {
+    return await parseSyncContent(content);
+  } catch (e) {
+    if (e.code === 'MOVED') return { updatedAt: '', device: '', people: [], encrypted: false };
+    throw e;
   }
-  const parsed = JSON.parse(content);
-  return {
-    updatedAt: parsed.updatedAt || '',
-    device: parsed.device || '',
-    people: Array.isArray(parsed.people) ? parsed.people.map(backfillPerson) : [],
-  };
 }
 
 async function ghPush(people) {
   const id = Sync.gistId();
   if (!id) throw new Error('Not connected');
   const updatedAt = new Date().toISOString();
+  const payload = { updatedAt, device: deviceLabel(), people };
+  let file, content;
+  if (Sync.encrypted()) {
+    const k = await SyncKeyStore.get();
+    // Never fall back to writing readable data into an encrypted store.
+    if (!k) throw new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is encrypted. Enter your passphrase to unlock it on this device.');
+    file = GIST_FILE_ENC;
+    content = JSON.stringify(await sealData(payload, k.key, k.salt));
+  } else {
+    // Before writing readable data, make sure the store has not been encrypted
+    // or moved by another device since this one last looked. Writing over it
+    // would undo the encryption.
+    const current = await ghFetch('/gists/' + id);
+    const text = await readGistFile(current);
+    if (text) {
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+      if (parsed && parsed.format === MOVED_FORMAT && parsed.movedTo) {
+        switchSyncGist(parsed.movedTo, true);
+        throw new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is now encrypted. Enter your passphrase to unlock it on this device.');
+      }
+      if (isEncryptedEnvelope(parsed)) {
+        Sync.setEncrypted(true);
+        throw new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is encrypted. Enter your passphrase to unlock it on this device.');
+      }
+    }
+    file = GIST_FILE;
+    content = JSON.stringify(payload);
+  }
   await ghFetch('/gists/' + id, {
     method: 'PATCH',
-    body: JSON.stringify({
-      files: {
-        [GIST_FILE]: {
-          content: JSON.stringify({ updatedAt, device: deviceLabel(), people }),
-        },
-      },
-    }),
+    body: JSON.stringify({ files: { [file]: { content } } }),
   });
   Sync.markPulled(updatedAt);
   return updatedAt;
+}
+
+// ---------- Switching sync over to encrypted ----------
+// Done once, from one device. In order, and nothing irreversible until the
+// new copy is proven to open:
+//  1. Combine this device's data with what is in the current store (nothing lost).
+//  2. Seal it with a key made from the passphrase and a fresh random salt.
+//  3. Create a NEW secret Gist holding only the sealed copy.
+//  4. Read it back and open it — if that fails, stop; the old store is untouched.
+//  5. Remember the key on this device and point sync at the new Gist.
+//  6. Empty the old Gist, leaving only a pointer to the new one, so other
+//     devices move across and nothing readable remains in its latest version.
+// The old Gist's EARLIER versions still hold readable data until it is deleted
+// (deleteOldSyncGist, below) — GitHub keeps every version of a Gist.
+async function enableSyncEncryption(passphrase, localPeople, onStep) {
+  const step = t => { if (onStep) onStep(t); };
+  const oldId = Sync.gistId();
+  if (!oldId) throw new Error('Turn on sync first.');
+  if (Sync.encrypted()) throw new Error('Sync is already encrypted.');
+  step('Fetching the current synced copy…');
+  let merged = localPeople;
+  const current = await ghFetch('/gists/' + oldId);
+  const text = await readGistFile(current);
+  if (text) {
+    const remote = await parseSyncContent(text);
+    merged = mergePeopleLists(localPeople, remote.people).people;
+  }
+  step('Locking your data with your passphrase…');
+  const salt = randomBytes(16);
+  const key = await deriveSyncKey(passphrase, salt);
+  const updatedAt = new Date().toISOString();
+  const envelope = await sealData({ updatedAt, device: deviceLabel(), people: merged }, key, salt);
+  step('Uploading the encrypted copy…');
+  const created = await ghFetch('/gists', {
+    method: 'POST',
+    body: JSON.stringify({ description: GIST_TAG_ENC, public: false, files: { [GIST_FILE_ENC]: { content: JSON.stringify(envelope) } } }),
+  });
+  step('Checking the encrypted copy opens…');
+  const check = await ghFetch('/gists/' + created.id);
+  const checkText = await readGistFile(check);
+  const reopened = await openData(JSON.parse(checkText), key);
+  if (!reopened || !Array.isArray(reopened.people) || reopened.people.length !== merged.length) {
+    throw new Error('The encrypted copy did not read back correctly, so nothing was switched. Your old sync is unchanged.');
+  }
+  await SyncKeyStore.set(key, salt);
+  Sync.save(Sync.token(), created.id);
+  Sync.setEncrypted(true);
+  Sync.setOldGistId(oldId);
+  Sync.markPulled(updatedAt);
+  Sync.clearDirty();
+  step('Emptying the old unencrypted copy…');
+  let oldEmptied = true;
+  try {
+    await ghFetch('/gists/' + oldId, {
+      method: 'PATCH',
+      body: JSON.stringify({ files: { [GIST_FILE]: { content: JSON.stringify({
+        format: MOVED_FORMAT, movedTo: created.id,
+        note: 'This store is now encrypted and has moved. This copy was emptied.',
+      }) } } }),
+    });
+  } catch (e) { oldEmptied = false; }
+  return { people: merged, newId: created.id, oldId, oldEmptied, updatedAt };
+}
+
+// Unlock an encrypted store on this device with the passphrase.
+async function unlockSyncWithPassphrase(passphrase) {
+  const id = Sync.gistId();
+  if (!id) throw new Error('Not connected to sync.');
+  const gist = await ghFetch('/gists/' + id);
+  const text = await readGistFile(gist);
+  if (!text) throw new Error('The encrypted store is empty.');
+  const envelope = JSON.parse(text);
+  if (!isEncryptedEnvelope(envelope)) throw new Error('That store is not encrypted.');
+  const { key, salt } = await keyForEnvelope(envelope, passphrase);
+  await SyncKeyStore.set(key, salt);
+  Sync.setEncrypted(true);
+}
+
+// Permanently delete the old readable Gist, with every version GitHub kept.
+async function deleteOldSyncGist() {
+  const oldId = Sync.oldGistId();
+  if (!oldId) return false;
+  if (oldId === Sync.gistId()) throw new Error('That is the store in use — it will not be deleted.');
+  try {
+    await ghFetch('/gists/' + oldId, { method: 'DELETE' });
+  } catch (e) {
+    if (e.status !== 404) throw e;   // already gone is fine
+  }
+  Sync.setOldGistId('');
+  return true;
 }
 
 function deviceLabel() {
@@ -5222,12 +5606,20 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.6.1';
+const APP_VERSION = '3.7.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '3.7.0', date: '2026-12-02', changes: [
+      ['added', 'Encryption for synced data and backups. In Settings → Sync, choose a passphrase and the app locks your data before it leaves the device: the copy on GitHub and any exported backup can only be opened with that passphrase. The passphrase is never stored or sent anywhere'],
+      ['added', 'Switching over is one step from one device. It makes a new encrypted Gist, checks it opens, then empties the old readable Gist and leaves a pointer so your other devices find the new one and ask for the passphrase once'],
+      ['added', 'A button to permanently delete the old unencrypted Gist, including the earlier versions GitHub keeps'],
+      ['fixed', 'The sync help text said the Gist was private and only your token could reach it. A secret Gist can be read by anyone with its link; it now says so'],
+    ],
+  },
   {
     version: '3.6.1', date: '2026-11-22', changes: [
       ['fixed', 'Photo edges on apps that draw white cards on a grey page (Bumble): the white header above the first photo was taken as part of it, and the white "We have things in common" card over its bottom was cropped in. Up to three flat page surfaces are now recognised as background'],
@@ -6198,6 +6590,7 @@ function RelationshipTracker() {
   // Push a few seconds after the last change, so a burst of edits is one upload.
   function schedulePush(next) {
     if (!Sync.configured() || !Sync.gistId()) return;
+    if (migratingRef.current) return;     // switching to encryption: the switch itself uploads everything
     Sync.markDirty();
     if (pushTimer.current) clearTimeout(pushTimer.current);
     pushTimer.current = setTimeout(() => { pushToCloud(next); }, 2500);
@@ -6211,7 +6604,9 @@ function RelationshipTracker() {
       Sync.clearDirty();
       setSyncState({ status: 'idle', last: stamp, error: '' });
     } catch (e) {
-      setSyncState(s2 => ({ ...s2, status: 'error', error: String(e.message || e) }));
+      // Locked: the change is safe on this device and goes up after unlocking.
+      if (e.code === 'NEED_PASSPHRASE') setSyncState(s2 => ({ ...s2, status: 'locked', error: '' }));
+      else setSyncState(s2 => ({ ...s2, status: 'error', error: String(e.message || e) }));
     }
   }
 
@@ -6257,7 +6652,12 @@ function RelationshipTracker() {
       setSyncConflict({ remote, localCount, unpushed: Sync.isDirty() });
       setSyncState({ status: 'idle', last: lastPull, error: '' });
     } catch (e) {
-      setSyncState(s2 => ({ ...s2, status: 'error', error: String(e.message || e) }));
+      if (e.code === 'NEED_PASSPHRASE') {
+        setSyncState(s2 => ({ ...s2, status: 'locked', error: '' }));
+        if (!atStartup) setNotice('Your synced data is encrypted. Enter your passphrase in Settings → Sync.');
+      } else {
+        setSyncState(s2 => ({ ...s2, status: 'error', error: String(e.message || e) }));
+      }
     }
   }
 
@@ -6316,13 +6716,50 @@ function RelationshipTracker() {
       setSyncState({ status: 'idle', last: Sync.lastPull(), error: '' });
       return true;
     } catch (e) {
+      if (e.code === 'NEED_PASSPHRASE') {
+        setSyncState({ status: 'locked', last: '', error: '' });
+        setNotice('Connected. Your synced data is encrypted — enter your passphrase to unlock it here.');
+        return true;
+      }
       setSyncState({ status: 'error', last: '', error: String(e.message || e) });
       return false;
     }
   }
 
+  // ----- Encryption -----
+  const migratingRef = React.useRef(false);
+
+  async function setUpSyncEncryption(passphrase, onStep) {
+    if (pushTimer.current) { clearTimeout(pushTimer.current); pushTimer.current = null; }
+    migratingRef.current = true;
+    setSyncState(s2 => ({ ...s2, status: 'syncing', error: '' }));
+    try {
+      const result = await enableSyncEncryption(passphrase, peopleRef.current, onStep);
+      setPeople(result.people);
+      await DataStore.set('people-list', JSON.stringify(result.people));
+      setSyncState({ status: 'idle', last: result.updatedAt, error: '' });
+      setNotice(result.oldEmptied
+        ? 'Encryption is on. The old readable copy has been emptied — delete it in Settings → Sync once your other devices show Encrypted.'
+        : 'Encryption is on. The old copy could not be emptied just now — delete it in Settings → Sync.');
+      return result;
+    } catch (e) {
+      setSyncState(s2 => ({ ...s2, status: 'idle', error: '' }));
+      throw e;
+    } finally {
+      migratingRef.current = false;
+    }
+  }
+
+  async function unlockSync(passphrase) {
+    await unlockSyncWithPassphrase(passphrase);
+    setSyncState(s2 => ({ ...s2, status: 'idle', error: '' }));
+    // Same rule as opening the app: with no unsaved changes of its own, this
+    // device simply takes the newer synced copy; with some, it asks.
+    await pullFromCloud(true);
+  }
+
   function disconnectSync() {
-    Sync.clear();
+    Sync.clear();      // also forgets the encryption key on this device
     setSyncState({ status: 'off', last: '', error: '' });
     setNotice('Sync turned off on this device. Nothing was deleted.');
   }
@@ -7032,6 +7469,8 @@ function RelationshipTracker() {
           onImportData={async (imported) => { await persist(imported); }}
           syncState={syncState}
           onConnectSync={connectSync}
+          onSetUpEncryption={setUpSyncEncryption}
+          onUnlockSync={unlockSync}
           onDisconnectSync={disconnectSync}
           onSyncNow={() => pullFromCloud(false)}
           onExported={(d) => { setExportStamp(d); setBackupNag(false); }}
@@ -7478,6 +7917,8 @@ function RelationshipTracker() {
             onImportData={async (imported) => { await persist(imported); }}
             syncState={syncState}
             onConnectSync={connectSync}
+            onSetUpEncryption={setUpSyncEncryption}
+            onUnlockSync={unlockSync}
             onDisconnectSync={disconnectSync}
             onSyncNow={() => pullFromCloud(false)}
             onExported={(d) => { setExportStamp(d); setBackupNag(false); }}
@@ -10532,7 +10973,7 @@ function CoachPanel({ onChanged }) {
   );
 }
 
-function SyncPanel({ syncState: rawState, onConnect, onDisconnect, onSyncNow, onRestoreMerge, onRestoreReplace }) {
+function SyncPanel({ syncState: rawState, onConnect, onDisconnect, onSyncNow, onRestoreMerge, onRestoreReplace, onSetUpEncryption, onUnlock }) {
   const syncState = rawState || { status: Sync.configured() ? 'idle' : 'off', last: Sync.lastPull(), error: '' };
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
@@ -10552,8 +10993,9 @@ function SyncPanel({ syncState: rawState, onConnect, onDisconnect, onSyncNow, on
       {!connected ? (
         <>
           <p className="text-xs text-stone-500 mb-2">
-            Paste a GitHub personal access token with the <strong>gist</strong> permission. Your data is kept in one
-            private Gist that only your token can reach, and every save is a restorable version.
+            Paste a GitHub personal access token with the <strong>gist</strong> permission. Your data is kept in a
+            secret Gist on your GitHub account, and every save is a restorable version. A secret Gist is not
+            private — anyone with its link can read it — so set up encryption once sync is on.
           </p>
           <input
             type="password" value={token} onChange={e => setToken(e.target.value)}
@@ -10569,16 +11011,24 @@ function SyncPanel({ syncState: rawState, onConnect, onDisconnect, onSyncNow, on
         <>
           <div className="flex items-center gap-2 text-sm">
             <span className={`w-2 h-2 rounded-full ${
-              syncState.status === 'error' ? 'bg-red-600' : syncState.status === 'syncing' ? 'bg-amber-500' : 'bg-emerald-600'
+              syncState.status === 'error' ? 'bg-red-600' : syncState.status === 'syncing' || syncState.status === 'locked' ? 'bg-amber-500' : 'bg-emerald-600'
             }`} />
             <span className="text-stone-700">
               {syncState.status === 'error' ? 'Sync problem'
+                : syncState.status === 'locked' ? 'Locked — passphrase needed on this device'
                 : syncState.status === 'syncing' ? 'Syncing…'
                 : syncState.last ? 'Synced ' + new Date(syncState.last).toLocaleString()
                 : 'Connected'}
             </span>
           </div>
           {syncState.error && <p className="text-xs text-red-700 mt-1">{syncState.error}</p>}
+          {syncState.status === 'locked' ? (
+            <SyncUnlock onUnlock={onUnlock} />
+          ) : Sync.encrypted() ? (
+            <EncryptedStatus />
+          ) : (
+            <EncryptionSetup onSetUp={onSetUpEncryption} />
+          )}
           <div className="flex gap-2 mt-2">
             <button onClick={onSyncNow}
               className="flex-1 border border-stone-300 rounded-md py-2 text-sm font-medium hover:bg-stone-100">Sync now</button>
@@ -10586,9 +11036,166 @@ function SyncPanel({ syncState: rawState, onConnect, onDisconnect, onSyncNow, on
               className="flex-1 border border-stone-300 rounded-md py-2 text-sm font-medium hover:bg-stone-100">Turn off here</button>
           </div>
           <p className="text-[11px] text-stone-400 mt-1">Changes upload a few seconds after you make them, and download when the app opens.</p>
-          <RestorePanel onMerge={onRestoreMerge} onReplace={onRestoreReplace} />
+          {syncState.status !== 'locked' && <RestorePanel onMerge={onRestoreMerge} onReplace={onRestoreReplace} />}
         </>
       )}
+    </div>
+  );
+}
+
+// A passphrase box with a show/hide switch. Kept off autofill: this is not a
+// website password and should not end up in a password manager by accident.
+function PassphraseInput({ value, onChange, placeholder, autoFocus, label }) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="relative">
+      <input type={show ? 'text' : 'password'} value={value} onChange={e => onChange(e.target.value)}
+        placeholder={placeholder} autoFocus={autoFocus} aria-label={label || placeholder}
+        autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+        className="w-full border border-stone-300 rounded-md px-3 py-2 pr-14 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
+      <button type="button" onClick={() => setShow(v => !v)}
+        className="absolute right-2 top-2 text-xs text-stone-500 hover:text-stone-900">{show ? 'Hide' : 'Show'}</button>
+    </div>
+  );
+}
+
+function EncryptionSetup({ onSetUp }) {
+  const [open, setOpen] = useState(false);
+  const [p1, setP1] = useState('');
+  const [p2, setP2] = useState('');
+  const [ack, setAck] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState('');
+  const [err, setErr] = useState('');
+  const problem = p1 || p2 ? passphraseProblem(p1, p2) : '';
+
+  async function go() {
+    setErr('');
+    if (passphraseProblem(p1, p2)) { setErr(passphraseProblem(p1, p2)); return; }
+    if (!ack) { setErr('Tick the box to confirm you have saved your passphrase somewhere safe.'); return; }
+    setBusy(true);
+    // On success this panel is replaced by the "Encrypted" view, which carries
+    // the confirmation; only a failure comes back here.
+    try {
+      await onSetUp(p1, setStep);
+    } catch (e) {
+      setErr(String(e.message || e));
+      setBusy(false);
+      setStep('');
+    }
+  }
+
+  return (
+    <div className="mt-3 border border-amber-200 bg-amber-50 rounded-md p-3" data-encryption-setup>
+      <p className="text-sm font-medium text-stone-800">Your synced data is not encrypted</p>
+      <p className="text-xs text-stone-600 mt-1">
+        Anyone who got hold of the Gist's link could read it. Encryption locks it with a passphrase only you know,
+        before it leaves this device.
+      </p>
+      {!open ? (
+        <button onClick={() => setOpen(true)}
+          className="mt-2 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800">
+          Set up encryption
+        </button>
+      ) : (
+        <div className="mt-2 space-y-2">
+          <p className="text-xs text-stone-600">
+            Choose a passphrase of at least {PASSPHRASE_MIN_LENGTH} characters. A short sentence you will remember is
+            best, e.g. four unrelated words. Use it nowhere else, and make it different from your app lock.
+          </p>
+          <PassphraseInput value={p1} onChange={setP1} placeholder="Passphrase" autoFocus />
+          <PassphraseInput value={p2} onChange={setP2} placeholder="Type it again" />
+          {problem && <p className="text-xs text-amber-800">{problem}</p>}
+          <label className="flex items-start gap-2 text-xs text-stone-700">
+            <input type="checkbox" checked={ack} onChange={e => setAck(e.target.checked)} className="mt-0.5" />
+            <span>
+              I have written this passphrase down somewhere safe. I understand that if I lose it, the synced copy cannot
+              be opened by anyone. The copies on my devices are not affected.
+            </span>
+          </label>
+          {err && <p className="text-xs text-red-700">{err}</p>}
+          <button onClick={go} disabled={busy}
+            className="w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-50">
+            {busy ? (step || 'Working…') : 'Encrypt my synced data'}
+          </button>
+          {!busy && <button onClick={() => { setOpen(false); setErr(''); }} className="w-full text-sm text-stone-500 py-1">Not now</button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SyncUnlock({ onUnlock }) {
+  const [p, setP] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  async function go() {
+    if (!p) return;
+    setBusy(true); setErr('');
+    try { await onUnlock(p); setP(''); }
+    catch (e) { setErr(e.code === 'WRONG_PASSPHRASE' ? 'That passphrase does not unlock your data. Check for typos and capitals.' : String(e.message || e)); }
+    setBusy(false);
+  }
+  return (
+    <div className="mt-3 border border-amber-200 bg-amber-50 rounded-md p-3" data-sync-unlock>
+      <p className="text-sm font-medium text-stone-800">Enter your passphrase</p>
+      <p className="text-xs text-stone-600 mt-1">
+        Your synced data is encrypted. Enter the passphrase once on this device and it will be remembered here.
+        Anything you change meanwhile is kept on this device and uploads after you unlock.
+      </p>
+      <div className="mt-2"><PassphraseInput value={p} onChange={setP} placeholder="Passphrase" /></div>
+      {err && <p className="text-xs text-red-700 mt-1">{err}</p>}
+      <button onClick={go} disabled={busy || !p}
+        className="mt-2 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-50">
+        {busy ? 'Unlocking…' : 'Unlock'}
+      </button>
+    </div>
+  );
+}
+
+function EncryptedStatus() {
+  return (
+    <div className="mt-3 border border-emerald-200 bg-emerald-50 rounded-md p-3" data-encrypted-status>
+      <p className="text-sm font-medium text-emerald-800">Encryption is on</p>
+      <p className="text-xs text-stone-700 mt-1">
+        Your synced data and backups are locked with your passphrase. The copy on GitHub cannot be read without it.
+      </p>
+      <OldCopyCard />
+    </div>
+  );
+}
+
+// The emptied, readable Gist from before encryption. Its latest version holds
+// nothing, but GitHub keeps every earlier version — those still contain the
+// readable data until the Gist is deleted.
+function OldCopyCard() {
+  const [oldId, setOldId] = useState(() => Sync.oldGistId());
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [deleted, setDeleted] = useState(false);
+  if (deleted) return <p className="text-xs text-emerald-800 mt-2">The old unencrypted copy has been deleted from GitHub.</p>;
+  if (!oldId) return null;
+  async function go() {
+    setBusy(true); setErr('');
+    try { await deleteOldSyncGist(); setOldId(''); setDeleted(true); }
+    catch (e) { setErr(String(e.message || e)); }
+    setBusy(false);
+  }
+  return (
+    <div className="mt-3 pt-3 border-t border-stone-200" data-old-copy>
+      <p className="text-xs font-medium text-stone-800">One step left: delete the old unencrypted copy</p>
+      <p className="text-xs text-stone-600 mt-1">
+        GitHub keeps every earlier version of a Gist, so your old readable data still exists there. Do this once your
+        other devices have opened the app and show <em>Encrypted</em>. It cannot be undone, but your data itself is
+        safe in the new encrypted copy and on your devices.
+      </p>
+      {err && <p className="text-xs text-red-700 mt-1">{err}</p>}
+      <button onClick={() => { if (confirm) go(); else setConfirm(true); }} disabled={busy}
+        className={`mt-2 w-full rounded-md py-2 text-sm font-medium disabled:opacity-50 ${confirm ? 'bg-red-700 text-white hover:bg-red-800' : 'border border-stone-300 hover:bg-stone-100'}`}>
+        {busy ? 'Deleting…' : confirm ? 'Yes — permanently delete the old copy' : 'Delete the old unencrypted copy'}
+      </button>
+      {confirm && !busy && <button onClick={() => setConfirm(false)} className="w-full text-sm text-stone-500 py-1">Cancel</button>}
     </div>
   );
 }
@@ -10938,7 +11545,7 @@ function InsightsModal({ people, onClose }) {
 
 // ---------- Settings (API key, export/import for backup or moving between devices) ----------
 
-function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync, onDisconnectSync, onSyncNow, onExported, onLockChanged, lockVersion, onRestoreMerge, onRestoreReplace, onShowChangelog }) {
+function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync, onDisconnectSync, onSyncNow, onExported, onLockChanged, lockVersion, onRestoreMerge, onRestoreReplace, onShowChangelog, onSetUpEncryption, onUnlockSync }) {
   const [apiKey, setApiKey] = useState(() => Local.get('anthropic-api-key') || '');
   const [showKey, setShowKey] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -10947,6 +11554,9 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportOutcome, setExportOutcome] = useState('');
+  const [lockedBackup, setLockedBackup] = useState(null);   // an encrypted backup waiting for its passphrase
+  const [backupPass, setBackupPass] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
   const importInputRef = React.useRef(null);
 
   function saveKey() {
@@ -10964,14 +11574,31 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
     setExportBusy(true);
     setExportOutcome('');
     const blob = { exportedAt: new Date().toISOString(), version: APP_VERSION, build: BUILD_STAMP, people };
-    const content = JSON.stringify(blob, null, 2);
-    const result = await saveFileToChosenLocation(content, 'spinning-plates-backup.json', 'application/json');
+    // With encryption on, a backup is sealed with the same passphrase as sync:
+    // a file left in Downloads or a cloud drive is as unreadable as the Gist.
+    let content, name;
+    if (Sync.encrypted()) {
+      const k = await SyncKeyStore.get();
+      if (!k) {
+        setExportBusy(false);
+        setExportOutcome('Unlock sync with your passphrase first — backups are encrypted with it.');
+        return;
+      }
+      content = JSON.stringify({ ...(await sealData(blob, k.key, k.salt)), kind: 'backup' });
+      name = 'spinning-plates-backup-encrypted.json';
+    } else {
+      content = JSON.stringify(blob, null, 2);
+      name = 'spinning-plates-backup.json';
+    }
+    const result = await saveFileToChosenLocation(content, name, 'application/json');
     setExportBusy(false);
     if (result === 'cancelled') return;   // he backed out — nothing was saved, so the nag stays live
     Local.set('rt:last-export', TODAY());
     if (onExported) onExported(TODAY());
-    setExportOutcome(result === 'saved' ? 'Saved.' : 'Downloaded.');
-    setTimeout(() => setExportOutcome(''), 2500);
+    setExportOutcome((result === 'saved' ? 'Backup saved' : 'Backup downloaded') + (Sync.encrypted()
+      ? ', encrypted with your passphrase.'
+      : '. This file is not encrypted — keep it somewhere private, or set up encryption under Sync.'));
+    setTimeout(() => setExportOutcome(''), 8000);
   }
 
   function handleImportFile(e) {
@@ -10980,22 +11607,51 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
     if (!file) return;
     setImportErr('');
     const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(reader.result);
-        const people2 = Array.isArray(parsed) ? parsed : parsed.people;
-        if (!Array.isArray(people2)) throw new Error('bad shape');
-        // Don't touch anything yet — show what this file would do first.
-        const incoming = people2.map(backfillPerson);
-        const preview = mergePeopleLists(people, incoming);
-        setPending({ incoming, preview, exportedAt: parsed.exportedAt || '' });
-        setConfirmReplace(false);
-      } catch (err) {
-        setImportErr('Could not read that file — expecting a backup exported from this app.');
+    reader.onload = async () => {
+      let parsed;
+      try { parsed = JSON.parse(reader.result); }
+      catch (err) { setImportErr('Could not read that file — expecting a backup exported from this app.'); return; }
+      if (isEncryptedEnvelope(parsed)) {
+        // Try this device's key first; ask for the passphrase only if it doesn't fit.
+        const k = await SyncKeyStore.get();
+        if (k && bytesToB64(k.salt) === parsed.kdf.salt) {
+          try { acceptBackup(await openData(parsed, k.key)); return; } catch (e) { /* fall through to asking */ }
+        }
+        setLockedBackup(parsed);
+        setBackupPass('');
+        return;
       }
+      acceptBackup(parsed);
     };
     reader.onerror = () => setImportErr('Could not read that file.');
     reader.readAsText(file);
+  }
+
+  function acceptBackup(parsed) {
+    try {
+      const people2 = Array.isArray(parsed) ? parsed : parsed.people;
+      if (!Array.isArray(people2)) throw new Error('bad shape');
+      // Don't touch anything yet — show what this file would do first.
+      const incoming = people2.map(backfillPerson);
+      const preview = mergePeopleLists(people, incoming);
+      setPending({ incoming, preview, exportedAt: parsed.exportedAt || '' });
+      setConfirmReplace(false);
+      setLockedBackup(null);
+    } catch (err) {
+      setImportErr('Could not read that file — expecting a backup exported from this app.');
+    }
+  }
+
+  async function openLockedBackup() {
+    setBackupBusy(true); setImportErr('');
+    try {
+      const { key } = await keyForEnvelope(lockedBackup, backupPass);
+      acceptBackup(await openData(lockedBackup, key));
+      setBackupPass('');
+    } catch (e) {
+      setImportErr(e.code === 'WRONG_PASSPHRASE' ? 'That passphrase does not open this backup.' : String(e.message || e));
+    }
+    setBackupBusy(false);
   }
 
   async function doMerge() {
@@ -11060,14 +11716,26 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
             <div className="flex items-center gap-2">
               <button onClick={exportData} disabled={exportBusy}
                 className="flex-1 flex items-center justify-center gap-1.5 border border-stone-300 rounded-md py-2 text-sm font-medium hover:bg-stone-100 disabled:opacity-60">
-                <Download className="w-4 h-4" /> {exportBusy ? 'Waiting…' : exportOutcome || 'Export backup'}
+                <Download className="w-4 h-4" /> {exportBusy ? 'Waiting…' : 'Export backup'}
               </button>
               <button onClick={() => importInputRef.current && importInputRef.current.click()} className="flex-1 flex items-center justify-center gap-1.5 border border-stone-300 rounded-md py-2 text-sm font-medium hover:bg-stone-100">
                 <Upload className="w-4 h-4" /> Import backup
               </button>
               <input ref={importInputRef} type="file" accept="application/json,.json" className="hidden" onChange={handleImportFile} />
             </div>
+            {exportOutcome && <p className="text-xs text-stone-600 mt-2" data-export-outcome>{exportOutcome}</p>}
             {importErr && <p className="text-xs text-red-700 mt-2">{importErr}</p>}
+            {lockedBackup && (
+              <div className="mt-2 border border-amber-200 bg-amber-50 rounded-md p-3" data-locked-backup>
+                <p className="text-sm text-stone-800">This backup is encrypted. Enter the passphrase it was saved with.</p>
+                <div className="mt-2"><PassphraseInput value={backupPass} onChange={setBackupPass} placeholder="Passphrase" /></div>
+                <button onClick={openLockedBackup} disabled={backupBusy || !backupPass}
+                  className="mt-2 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-50">
+                  {backupBusy ? 'Opening…' : 'Open backup'}
+                </button>
+                <button onClick={() => setLockedBackup(null)} className="w-full text-sm text-stone-500 py-1">Cancel</button>
+              </div>
+            )}
 
             {pending && (
               <div className="mt-3 border border-stone-300 rounded-md p-3 bg-stone-50">
@@ -11116,6 +11784,8 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
               onSyncNow={onSyncNow}
               onRestoreMerge={onRestoreMerge}
               onRestoreReplace={onRestoreReplace}
+              onSetUpEncryption={onSetUpEncryption}
+              onUnlock={onUnlockSync}
             />
             {(() => {
               let last = null;
@@ -11561,15 +12231,249 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-11-22 20:56 GMT';
+const BUILD_STAMP = '2026-12-02 12:36 GMT';
 
-// ---------- Cross-device sync (private GitHub Gist) ----------
-// The whole dataset is kept as one JSON file in a private Gist. A personal
-// access token with the "gist" permission is all it needs — no server, and the
-// Gist's own revision history doubles as versioned backups.
+// ---------- Encryption for anything that leaves this device ----------
+// Synced data and backups are locked with a passphrase before they leave the
+// phone, so the copy on GitHub (or a backup file) is unreadable without it.
+//
+// How it works, in plain terms:
+// - The passphrase is stretched into a 256-bit key with PBKDF2 (600,000 rounds
+//   of SHA-256), which makes guessing passphrases slow even with a fast computer.
+//   A random "salt" makes the key unique to this data store.
+// - The data is compressed, then sealed with AES-GCM. GCM also proves the data
+//   wasn't altered and tells us cleanly when a passphrase is wrong.
+// - A fresh random IV is used for every save, so no two saves look alike.
+// - The passphrase itself is never stored or sent anywhere. The derived key is
+//   remembered on this device only (in a form the page cannot read back out).
+//
+// Nothing here is home-made cryptography: it is the browser's built-in Web
+// Crypto implementation, used in the standard way.
+const ENC_FORMAT = 'spinning-plates-encrypted';
+const ENC_VERSION = 1;
+const ENC_KDF_ITERATIONS = 600000;
+const PASSPHRASE_MIN_LENGTH = 12;
+class SyncCryptoError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+function bytesToB64(bytes) {
+  let bin = '';
+  const CHUNK = 0x8000; // spread in chunks: one huge apply() overflows the stack on big photo sets
+  for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  return btoa(bin);
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function randomBytes(n) {
+  const b = new Uint8Array(n);
+  crypto.getRandomValues(b);
+  return b;
+}
+
+// Gzip through the browser's CompressionStream when it has one. Photos are
+// stored as text, which compresses well, and that keeps the encrypted file
+// about the size of today's unencrypted one.
+async function streamBytes(bytes, transform) {
+  const writer = transform.writable.getWriter();
+  writer.write(bytes).catch(() => {});
+  writer.close().catch(() => {});
+  const reader = transform.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const {
+      done,
+      value
+    } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  chunks.forEach(c => {
+    out.set(c, off);
+    off += c.length;
+  });
+  return out;
+}
+const canCompress = () => typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+function cryptoAvailable() {
+  return typeof crypto !== 'undefined' && !!crypto.subtle && typeof crypto.getRandomValues === 'function';
+}
+async function deriveSyncKey(passphrase, salt) {
+  if (!cryptoAvailable()) throw new SyncCryptoError('NO_CRYPTO', 'This browser cannot encrypt. Open the app over https in Chrome.');
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({
+    name: 'PBKDF2',
+    salt,
+    iterations: ENC_KDF_ITERATIONS,
+    hash: 'SHA-256'
+  }, material, {
+    name: 'AES-GCM',
+    length: 256
+  }, false,
+  // not extractable: the page itself cannot read the key back out
+  ['encrypt', 'decrypt']);
+}
+function isEncryptedEnvelope(x) {
+  return !!x && typeof x === 'object' && x.format === ENC_FORMAT;
+}
+
+// Lock an object up. Returns the envelope that is stored or saved: only the
+// salt, the IV and the sealed data — nothing readable about what is inside.
+async function sealData(obj, key, salt) {
+  let bytes = new TextEncoder().encode(JSON.stringify(obj));
+  const zip = canCompress() ? 'gzip' : 'none';
+  if (zip === 'gzip') bytes = await streamBytes(bytes, new CompressionStream('gzip'));
+  const iv = randomBytes(12);
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({
+    name: 'AES-GCM',
+    iv
+  }, key, bytes));
+  return {
+    format: ENC_FORMAT,
+    v: ENC_VERSION,
+    kdf: {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      iterations: ENC_KDF_ITERATIONS,
+      salt: bytesToB64(salt)
+    },
+    cipher: {
+      name: 'AES-GCM',
+      iv: bytesToB64(iv)
+    },
+    zip,
+    data: bytesToB64(sealed)
+  };
+}
+async function openData(envelope, key) {
+  if (!isEncryptedEnvelope(envelope)) throw new SyncCryptoError('NOT_ENCRYPTED', 'That data is not encrypted.');
+  if (envelope.v > ENC_VERSION) throw new SyncCryptoError('TOO_NEW', 'This was saved by a newer version of the app. Update this device first.');
+  let bytes;
+  try {
+    bytes = new Uint8Array(await crypto.subtle.decrypt({
+      name: 'AES-GCM',
+      iv: b64ToBytes(envelope.cipher.iv)
+    }, key, b64ToBytes(envelope.data)));
+  } catch (e) {
+    // GCM refuses to open with the wrong key, and refuses data that was altered.
+    throw new SyncCryptoError('WRONG_PASSPHRASE', 'That passphrase does not unlock this data.');
+  }
+  if (envelope.zip === 'gzip') {
+    if (!canCompress()) throw new SyncCryptoError('NO_CRYPTO', 'This browser cannot unpack the data. Update Chrome.');
+    bytes = await streamBytes(bytes, new DecompressionStream('gzip'));
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+// The salt that belongs to an envelope, as bytes.
+function envelopeSalt(envelope) {
+  return b64ToBytes(envelope.kdf.salt);
+}
+
+// Unlock an envelope from a passphrase typed in now.
+async function keyForEnvelope(envelope, passphrase) {
+  const salt = envelopeSalt(envelope);
+  const key = await deriveSyncKey(passphrase, salt);
+  await openData(envelope, key); // proves the passphrase before anything relies on it
+  return {
+    key,
+    salt
+  };
+}
+function passphraseProblem(p, confirm) {
+  const s = String(p || '');
+  if (s.length < PASSPHRASE_MIN_LENGTH) return 'Use at least ' + PASSPHRASE_MIN_LENGTH + ' characters — a short sentence works well.';
+  if (/^(.)\1+$/.test(s)) return 'That is one character repeated. Use a few real words.';
+  if (confirm !== undefined && s !== confirm) return 'The two entries do not match.';
+  return '';
+}
+
+// Where this device keeps the unlocked key between visits. IndexedDB can hold
+// the key object itself without it ever becoming readable text. Without
+// IndexedDB the key lives only until the app is closed.
+const SyncKeyStore = (() => {
+  let memo = null; // { key, salt } for this session
+  const DB = 'spinning-plates-keys',
+    STORE = 'k';
+  const hasIDB = () => typeof indexedDB !== 'undefined';
+  function db() {
+    return new Promise((res, rej) => {
+      const req = indexedDB.open(DB, 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore(STORE);
+      };
+      req.onsuccess = () => res(req.result);
+      req.onerror = () => rej(req.error);
+    });
+  }
+  function op(mode, fn) {
+    return db().then(d => new Promise((res, rej) => {
+      const r = fn(d.transaction(STORE, mode).objectStore(STORE));
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    }));
+  }
+  return {
+    async get() {
+      if (memo) return memo;
+      if (!hasIDB()) return null;
+      try {
+        const v = await op('readonly', s => s.get('sync'));
+        if (v && v.key && v.salt) memo = {
+          key: v.key,
+          salt: new Uint8Array(v.salt)
+        };
+      } catch (e) {/* no stored key */}
+      return memo;
+    },
+    async set(key, salt) {
+      memo = {
+        key,
+        salt
+      };
+      if (!hasIDB()) return;
+      try {
+        await op('readwrite', s => s.put({
+          key,
+          salt: Array.from(salt)
+        }, 'sync'));
+      } catch (e) {/* memory only */}
+    },
+    async clear() {
+      memo = null;
+      if (!hasIDB()) return;
+      try {
+        await op('readwrite', s => s.delete('sync'));
+      } catch (e) {/* nothing stored */}
+    }
+  };
+})();
+
+// ---------- Cross-device sync (GitHub Gist) ----------
+// The whole dataset is kept as one file in a secret Gist. A personal access
+// token with the "gist" permission is all it needs — no server, and the Gist's
+// own revision history doubles as versioned backups.
+//
+// A secret Gist is NOT private: anyone who has its link can read it. So once
+// encryption is set up, the Gist only ever holds the sealed envelope (see
+// above), in a new Gist of its own. The old readable Gist is emptied and left
+// with a pointer to the new one, so other devices find their way across.
 
 const GIST_FILE = 'relationship-tracker-data.json';
 const GIST_TAG = 'Spinning Plates: private data store (do not edit by hand)';
+const GIST_FILE_ENC = 'spinning-plates-encrypted.json';
+const GIST_TAG_ENC = 'Spinning Plates: encrypted data store (do not edit by hand)';
+const MOVED_FORMAT = 'spinning-plates-moved';
 const Sync = {
   token() {
     return Local.get('rt:gh-token') || '';
@@ -11600,11 +12504,28 @@ const Sync = {
   isDirty() {
     return Local.get('rt:unpushed') === '1';
   },
+  // This device reads and writes the encrypted store.
+  encrypted() {
+    return Local.get('rt:sync-encrypted') === '1';
+  },
+  setEncrypted(on) {
+    if (on) Local.set('rt:sync-encrypted', '1');else Local.remove('rt:sync-encrypted');
+  },
+  // The emptied readable Gist, kept until he deletes it.
+  oldGistId() {
+    return Local.get('rt:old-gist-id') || '';
+  },
+  setOldGistId(id) {
+    if (id) Local.set('rt:old-gist-id', id);else Local.remove('rt:old-gist-id');
+  },
   clear() {
     Local.remove('rt:gh-token');
     Local.remove('rt:gist-id');
     Local.remove('rt:last-pull');
     Local.remove('rt:unpushed');
+    Local.remove('rt:sync-encrypted');
+    Local.remove('rt:old-gist-id');
+    SyncKeyStore.clear();
   }
 };
 async function ghFetch(path, options) {
@@ -11619,10 +12540,90 @@ async function ghFetch(path, options) {
       ...(options && options.headers)
     }
   });
-  if (res.status === 401) throw new Error('That token was rejected — check it was copied in full.');
-  if (res.status === 403) throw new Error('GitHub refused the request. The token may lack the "gist" permission.');
-  if (!res.ok) throw new Error('GitHub returned ' + res.status);
+  const fail = msg => {
+    const e = new Error(msg);
+    e.status = res.status;
+    return e;
+  };
+  if (res.status === 401) throw fail('That token was rejected — check it was copied in full.');
+  if (res.status === 403) throw fail('GitHub refused the request. The token may lack the "gist" permission.');
+  if (res.status === 404) throw fail('GitHub could not find the sync store.');
+  if (!res.ok) throw fail('GitHub returned ' + res.status);
+  if (res.status === 204) return null;
   return res.json();
+}
+
+// The data file inside a gist, read in full. Gists over ~1MB come back
+// truncated, with the complete copy at raw_url.
+async function readGistFile(gist) {
+  const files = gist && gist.files || {};
+  const file = files[GIST_FILE_ENC] || files[GIST_FILE];
+  if (!file) return null;
+  let content = file.content;
+  if (file.truncated && file.raw_url) {
+    const raw = await fetch(file.raw_url);
+    if (!raw.ok) throw new Error('Could not download the full sync file.');
+    content = await raw.text();
+  }
+  return content || null;
+}
+
+// Turn the stored text into data. Three shapes can be found:
+//  - the sealed envelope: opened with this device's key (or the passphrase is asked for);
+//  - the "moved" pointer left in the old Gist: followed by the caller;
+//  - plain readable JSON: from before encryption.
+async function parseSyncContent(content) {
+  const parsed = JSON.parse(content);
+  if (parsed && parsed.format === MOVED_FORMAT) {
+    throw Object.assign(new SyncCryptoError('MOVED', 'The sync store has moved.'), {
+      movedTo: parsed.movedTo
+    });
+  }
+  let payload = parsed;
+  if (isEncryptedEnvelope(parsed)) {
+    const k = await SyncKeyStore.get();
+    const need = () => Object.assign(new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is encrypted. Enter your passphrase to unlock it on this device.'), {
+      envelope: parsed
+    });
+    if (!k) throw need();
+    // A remembered key that no longer fits (the store was re-made with a new
+    // passphrase) is forgotten, and the passphrase asked for again.
+    if (bytesToB64(k.salt) !== parsed.kdf.salt) {
+      await SyncKeyStore.clear();
+      throw need();
+    }
+    try {
+      payload = await openData(parsed, k.key);
+    } catch (e) {
+      if (e.code === 'WRONG_PASSPHRASE') {
+        await SyncKeyStore.clear();
+        throw need();
+      }
+      throw e;
+    }
+  }
+  return {
+    updatedAt: payload.updatedAt || '',
+    device: payload.device || '',
+    people: Array.isArray(payload.people) ? payload.people.map(backfillPerson) : [],
+    encrypted: isEncryptedEnvelope(parsed)
+  };
+}
+
+// Find this account's store. The encrypted one wins whenever it exists.
+async function findSyncGist() {
+  const gists = await ghFetch('/gists?per_page=100');
+  const list = gists || [];
+  const enc = list.find(g => g.description === GIST_TAG_ENC || g.files && g.files[GIST_FILE_ENC]);
+  if (enc) return {
+    id: enc.id,
+    encrypted: true
+  };
+  const old = list.find(g => g.description === GIST_TAG || g.files && g.files[GIST_FILE]);
+  return old ? {
+    id: old.id,
+    encrypted: false
+  } : null;
 }
 
 // Find the app's existing gist for this account, or make one.
@@ -11630,9 +12631,11 @@ async function ghConnect() {
   const me = await ghFetch('/user');
   let id = Sync.gistId();
   if (!id) {
-    const gists = await ghFetch('/gists?per_page=100');
-    const found = (gists || []).find(g => g.description === GIST_TAG || g.files && g.files[GIST_FILE]);
-    if (found) id = found.id;
+    const found = await findSyncGist();
+    if (found) {
+      id = found.id;
+      if (found.encrypted) Sync.setEncrypted(true);
+    }
   }
   if (!id) {
     const created = await ghFetch('/gists', {
@@ -11658,26 +12661,46 @@ async function ghConnect() {
     gistId: id
   };
 }
-async function ghPull() {
+
+// Point this device at a different store (it moved, or the old one was deleted).
+function switchSyncGist(id, encrypted) {
+  Sync.save(Sync.token(), id);
+  if (encrypted) Sync.setEncrypted(true);
+  Sync.markPulled(''); // a new store: nothing from the old one counts as "already pulled"
+}
+async function ghPull(hops) {
   const id = Sync.gistId();
   if (!id) return null;
-  const gist = await ghFetch('/gists/' + id);
-  const file = gist.files && gist.files[GIST_FILE];
-  if (!file) return null;
-  let content = file.content;
-  // Gists over ~1MB come back truncated, with the full copy at raw_url.
-  if (file.truncated && file.raw_url) {
-    const raw = await fetch(file.raw_url);
-    if (!raw.ok) throw new Error('Could not download the full sync file.');
-    content = await raw.text();
+  const n = hops || 0;
+  let gist;
+  try {
+    gist = await ghFetch('/gists/' + id);
+  } catch (e) {
+    // The store this device knew was deleted (the old readable copy, most
+    // likely). Look for the account's current one and carry on there.
+    if (e.status === 404 && n < 2) {
+      const found = await findSyncGist();
+      if (found && found.id !== id) {
+        switchSyncGist(found.id, found.encrypted);
+        return ghPull(n + 1);
+      }
+    }
+    throw e;
   }
+  const content = await readGistFile(gist);
   if (!content) return null;
-  const parsed = JSON.parse(content);
-  return {
-    updatedAt: parsed.updatedAt || '',
-    device: parsed.device || '',
-    people: Array.isArray(parsed.people) ? parsed.people.map(backfillPerson) : []
-  };
+  try {
+    const remote = await parseSyncContent(content);
+    if (remote.encrypted && !Sync.encrypted()) Sync.setEncrypted(true);
+    return remote;
+  } catch (e) {
+    if (e.code === 'MOVED' && e.movedTo && n < 2) {
+      switchSyncGist(e.movedTo, true);
+      return ghPull(n + 1);
+    }
+    if (e.code === 'NEED_PASSPHRASE') Sync.setEncrypted(true);
+    throw e;
+  }
 }
 
 // Every save to the Gist is a revision GitHub keeps. That is the safety net when
@@ -11696,41 +12719,197 @@ async function ghRevision(version) {
   const id = Sync.gistId();
   if (!id) throw new Error('Not connected to sync.');
   const gist = await ghFetch('/gists/' + id + '/' + version);
-  const file = gist.files && gist.files[GIST_FILE];
-  if (!file) throw new Error('That revision has no data file.');
-  let content = file.content;
-  if (file.truncated && file.raw_url) {
-    const raw = await fetch(file.raw_url);
-    if (!raw.ok) throw new Error('Could not download that revision.');
-    content = await raw.text();
+  const content = await readGistFile(gist);
+  if (!content) throw new Error('That revision has no data file.');
+  try {
+    return await parseSyncContent(content);
+  } catch (e) {
+    if (e.code === 'MOVED') return {
+      updatedAt: '',
+      device: '',
+      people: [],
+      encrypted: false
+    };
+    throw e;
   }
-  const parsed = JSON.parse(content);
-  return {
-    updatedAt: parsed.updatedAt || '',
-    device: parsed.device || '',
-    people: Array.isArray(parsed.people) ? parsed.people.map(backfillPerson) : []
-  };
 }
 async function ghPush(people) {
   const id = Sync.gistId();
   if (!id) throw new Error('Not connected');
   const updatedAt = new Date().toISOString();
+  const payload = {
+    updatedAt,
+    device: deviceLabel(),
+    people
+  };
+  let file, content;
+  if (Sync.encrypted()) {
+    const k = await SyncKeyStore.get();
+    // Never fall back to writing readable data into an encrypted store.
+    if (!k) throw new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is encrypted. Enter your passphrase to unlock it on this device.');
+    file = GIST_FILE_ENC;
+    content = JSON.stringify(await sealData(payload, k.key, k.salt));
+  } else {
+    // Before writing readable data, make sure the store has not been encrypted
+    // or moved by another device since this one last looked. Writing over it
+    // would undo the encryption.
+    const current = await ghFetch('/gists/' + id);
+    const text = await readGistFile(current);
+    if (text) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch (e) {
+        parsed = null;
+      }
+      if (parsed && parsed.format === MOVED_FORMAT && parsed.movedTo) {
+        switchSyncGist(parsed.movedTo, true);
+        throw new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is now encrypted. Enter your passphrase to unlock it on this device.');
+      }
+      if (isEncryptedEnvelope(parsed)) {
+        Sync.setEncrypted(true);
+        throw new SyncCryptoError('NEED_PASSPHRASE', 'Your synced data is encrypted. Enter your passphrase to unlock it on this device.');
+      }
+    }
+    file = GIST_FILE;
+    content = JSON.stringify(payload);
+  }
   await ghFetch('/gists/' + id, {
     method: 'PATCH',
     body: JSON.stringify({
       files: {
-        [GIST_FILE]: {
-          content: JSON.stringify({
-            updatedAt,
-            device: deviceLabel(),
-            people
-          })
+        [file]: {
+          content
         }
       }
     })
   });
   Sync.markPulled(updatedAt);
   return updatedAt;
+}
+
+// ---------- Switching sync over to encrypted ----------
+// Done once, from one device. In order, and nothing irreversible until the
+// new copy is proven to open:
+//  1. Combine this device's data with what is in the current store (nothing lost).
+//  2. Seal it with a key made from the passphrase and a fresh random salt.
+//  3. Create a NEW secret Gist holding only the sealed copy.
+//  4. Read it back and open it — if that fails, stop; the old store is untouched.
+//  5. Remember the key on this device and point sync at the new Gist.
+//  6. Empty the old Gist, leaving only a pointer to the new one, so other
+//     devices move across and nothing readable remains in its latest version.
+// The old Gist's EARLIER versions still hold readable data until it is deleted
+// (deleteOldSyncGist, below) — GitHub keeps every version of a Gist.
+async function enableSyncEncryption(passphrase, localPeople, onStep) {
+  const step = t => {
+    if (onStep) onStep(t);
+  };
+  const oldId = Sync.gistId();
+  if (!oldId) throw new Error('Turn on sync first.');
+  if (Sync.encrypted()) throw new Error('Sync is already encrypted.');
+  step('Fetching the current synced copy…');
+  let merged = localPeople;
+  const current = await ghFetch('/gists/' + oldId);
+  const text = await readGistFile(current);
+  if (text) {
+    const remote = await parseSyncContent(text);
+    merged = mergePeopleLists(localPeople, remote.people).people;
+  }
+  step('Locking your data with your passphrase…');
+  const salt = randomBytes(16);
+  const key = await deriveSyncKey(passphrase, salt);
+  const updatedAt = new Date().toISOString();
+  const envelope = await sealData({
+    updatedAt,
+    device: deviceLabel(),
+    people: merged
+  }, key, salt);
+  step('Uploading the encrypted copy…');
+  const created = await ghFetch('/gists', {
+    method: 'POST',
+    body: JSON.stringify({
+      description: GIST_TAG_ENC,
+      public: false,
+      files: {
+        [GIST_FILE_ENC]: {
+          content: JSON.stringify(envelope)
+        }
+      }
+    })
+  });
+  step('Checking the encrypted copy opens…');
+  const check = await ghFetch('/gists/' + created.id);
+  const checkText = await readGistFile(check);
+  const reopened = await openData(JSON.parse(checkText), key);
+  if (!reopened || !Array.isArray(reopened.people) || reopened.people.length !== merged.length) {
+    throw new Error('The encrypted copy did not read back correctly, so nothing was switched. Your old sync is unchanged.');
+  }
+  await SyncKeyStore.set(key, salt);
+  Sync.save(Sync.token(), created.id);
+  Sync.setEncrypted(true);
+  Sync.setOldGistId(oldId);
+  Sync.markPulled(updatedAt);
+  Sync.clearDirty();
+  step('Emptying the old unencrypted copy…');
+  let oldEmptied = true;
+  try {
+    await ghFetch('/gists/' + oldId, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        files: {
+          [GIST_FILE]: {
+            content: JSON.stringify({
+              format: MOVED_FORMAT,
+              movedTo: created.id,
+              note: 'This store is now encrypted and has moved. This copy was emptied.'
+            })
+          }
+        }
+      })
+    });
+  } catch (e) {
+    oldEmptied = false;
+  }
+  return {
+    people: merged,
+    newId: created.id,
+    oldId,
+    oldEmptied,
+    updatedAt
+  };
+}
+
+// Unlock an encrypted store on this device with the passphrase.
+async function unlockSyncWithPassphrase(passphrase) {
+  const id = Sync.gistId();
+  if (!id) throw new Error('Not connected to sync.');
+  const gist = await ghFetch('/gists/' + id);
+  const text = await readGistFile(gist);
+  if (!text) throw new Error('The encrypted store is empty.');
+  const envelope = JSON.parse(text);
+  if (!isEncryptedEnvelope(envelope)) throw new Error('That store is not encrypted.');
+  const {
+    key,
+    salt
+  } = await keyForEnvelope(envelope, passphrase);
+  await SyncKeyStore.set(key, salt);
+  Sync.setEncrypted(true);
+}
+
+// Permanently delete the old readable Gist, with every version GitHub kept.
+async function deleteOldSyncGist() {
+  const oldId = Sync.oldGistId();
+  if (!oldId) return false;
+  if (oldId === Sync.gistId()) throw new Error('That is the store in use — it will not be deleted.');
+  try {
+    await ghFetch('/gists/' + oldId, {
+      method: 'DELETE'
+    });
+  } catch (e) {
+    if (e.status !== 404) throw e; // already gone is fine
+  }
+  Sync.setOldGistId('');
+  return true;
 }
 function deviceLabel() {
   const ua = navigator && navigator.userAgent || '';
@@ -16834,12 +18013,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.6.1';
+const APP_VERSION = '3.7.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '3.7.0',
+  date: '2026-12-02',
+  changes: [['added', 'Encryption for synced data and backups. In Settings → Sync, choose a passphrase and the app locks your data before it leaves the device: the copy on GitHub and any exported backup can only be opened with that passphrase. The passphrase is never stored or sent anywhere'], ['added', 'Switching over is one step from one device. It makes a new encrypted Gist, checks it opens, then empties the old readable Gist and leaves a pointer so your other devices find the new one and ask for the passphrase once'], ['added', 'A button to permanently delete the old unencrypted Gist, including the earlier versions GitHub keeps'], ['fixed', 'The sync help text said the Gist was private and only your token could reach it. A secret Gist can be read by anyone with its link; it now says so']]
+}, {
   version: '3.6.1',
   date: '2026-11-22',
   changes: [['fixed', 'Photo edges on apps that draw white cards on a grey page (Bumble): the white header above the first photo was taken as part of it, and the white "We have things in common" card over its bottom was cropped in. Up to three flat page surfaces are now recognised as background'], ['fixed', 'On a screenshot saved at reduced size, the slicer could never find the gaps between blocks, because it required a gap of 40 pixels however small the image. The gap is now measured relative to the image width']]
@@ -17605,6 +18788,7 @@ function RelationshipTracker() {
   // Push a few seconds after the last change, so a burst of edits is one upload.
   function schedulePush(next) {
     if (!Sync.configured() || !Sync.gistId()) return;
+    if (migratingRef.current) return; // switching to encryption: the switch itself uploads everything
     Sync.markDirty();
     if (pushTimer.current) clearTimeout(pushTimer.current);
     pushTimer.current = setTimeout(() => {
@@ -17627,7 +18811,12 @@ function RelationshipTracker() {
         error: ''
       });
     } catch (e) {
-      setSyncState(s2 => ({
+      // Locked: the change is safe on this device and goes up after unlocking.
+      if (e.code === 'NEED_PASSPHRASE') setSyncState(s2 => ({
+        ...s2,
+        status: 'locked',
+        error: ''
+      }));else setSyncState(s2 => ({
         ...s2,
         status: 'error',
         error: String(e.message || e)
@@ -17700,11 +18889,20 @@ function RelationshipTracker() {
         error: ''
       });
     } catch (e) {
-      setSyncState(s2 => ({
-        ...s2,
-        status: 'error',
-        error: String(e.message || e)
-      }));
+      if (e.code === 'NEED_PASSPHRASE') {
+        setSyncState(s2 => ({
+          ...s2,
+          status: 'locked',
+          error: ''
+        }));
+        if (!atStartup) setNotice('Your synced data is encrypted. Enter your passphrase in Settings → Sync.');
+      } else {
+        setSyncState(s2 => ({
+          ...s2,
+          status: 'error',
+          error: String(e.message || e)
+        }));
+      }
     }
   }
   async function resolveConflict(mode) {
@@ -17771,6 +18969,15 @@ function RelationshipTracker() {
       });
       return true;
     } catch (e) {
+      if (e.code === 'NEED_PASSPHRASE') {
+        setSyncState({
+          status: 'locked',
+          last: '',
+          error: ''
+        });
+        setNotice('Connected. Your synced data is encrypted — enter your passphrase to unlock it here.');
+        return true;
+      }
       setSyncState({
         status: 'error',
         last: '',
@@ -17779,8 +18986,55 @@ function RelationshipTracker() {
       return false;
     }
   }
+
+  // ----- Encryption -----
+  const migratingRef = React.useRef(false);
+  async function setUpSyncEncryption(passphrase, onStep) {
+    if (pushTimer.current) {
+      clearTimeout(pushTimer.current);
+      pushTimer.current = null;
+    }
+    migratingRef.current = true;
+    setSyncState(s2 => ({
+      ...s2,
+      status: 'syncing',
+      error: ''
+    }));
+    try {
+      const result = await enableSyncEncryption(passphrase, peopleRef.current, onStep);
+      setPeople(result.people);
+      await DataStore.set('people-list', JSON.stringify(result.people));
+      setSyncState({
+        status: 'idle',
+        last: result.updatedAt,
+        error: ''
+      });
+      setNotice(result.oldEmptied ? 'Encryption is on. The old readable copy has been emptied — delete it in Settings → Sync once your other devices show Encrypted.' : 'Encryption is on. The old copy could not be emptied just now — delete it in Settings → Sync.');
+      return result;
+    } catch (e) {
+      setSyncState(s2 => ({
+        ...s2,
+        status: 'idle',
+        error: ''
+      }));
+      throw e;
+    } finally {
+      migratingRef.current = false;
+    }
+  }
+  async function unlockSync(passphrase) {
+    await unlockSyncWithPassphrase(passphrase);
+    setSyncState(s2 => ({
+      ...s2,
+      status: 'idle',
+      error: ''
+    }));
+    // Same rule as opening the app: with no unsaved changes of its own, this
+    // device simply takes the newer synced copy; with some, it asks.
+    await pullFromCloud(true);
+  }
   function disconnectSync() {
-    Sync.clear();
+    Sync.clear(); // also forgets the encryption key on this device
     setSyncState({
       status: 'off',
       last: '',
@@ -18590,6 +19844,8 @@ function RelationshipTracker() {
     },
     syncState: syncState,
     onConnectSync: connectSync,
+    onSetUpEncryption: setUpSyncEncryption,
+    onUnlockSync: unlockSync,
     onDisconnectSync: disconnectSync,
     onSyncNow: () => pullFromCloud(false),
     onExported: d => {
@@ -19000,6 +20256,8 @@ function RelationshipTracker() {
       },
       syncState: syncState,
       onConnectSync: connectSync,
+      onSetUpEncryption: setUpSyncEncryption,
+      onUnlockSync: unlockSync,
       onDisconnectSync: disconnectSync,
       onSyncNow: () => pullFromCloud(false),
       onExported: d => {
@@ -22591,7 +23849,9 @@ function SyncPanel({
   onDisconnect,
   onSyncNow,
   onRestoreMerge,
-  onRestoreReplace
+  onRestoreReplace,
+  onSetUpEncryption,
+  onUnlock
 }) {
   const syncState = rawState || {
     status: Sync.configured() ? 'idle' : 'off',
@@ -22614,7 +23874,7 @@ function SyncPanel({
     className: "text-sm font-semibold text-stone-700 mb-1"
   }, "Sync across devices"), !connected ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500 mb-2"
-  }, "Paste a GitHub personal access token with the ", /*#__PURE__*/React.createElement("strong", null, "gist"), " permission. Your data is kept in one private Gist that only your token can reach, and every save is a restorable version."), /*#__PURE__*/React.createElement("input", {
+  }, "Paste a GitHub personal access token with the ", /*#__PURE__*/React.createElement("strong", null, "gist"), " permission. Your data is kept in a secret Gist on your GitHub account, and every save is a restorable version. A secret Gist is not private — anyone with its link can read it — so set up encryption once sync is on."), /*#__PURE__*/React.createElement("input", {
     type: "password",
     value: token,
     onChange: e => setToken(e.target.value),
@@ -22627,12 +23887,16 @@ function SyncPanel({
   }, busy ? 'Connecting…' : 'Turn on sync')) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-2 text-sm"
   }, /*#__PURE__*/React.createElement("span", {
-    className: `w-2 h-2 rounded-full ${syncState.status === 'error' ? 'bg-red-600' : syncState.status === 'syncing' ? 'bg-amber-500' : 'bg-emerald-600'}`
+    className: `w-2 h-2 rounded-full ${syncState.status === 'error' ? 'bg-red-600' : syncState.status === 'syncing' || syncState.status === 'locked' ? 'bg-amber-500' : 'bg-emerald-600'}`
   }), /*#__PURE__*/React.createElement("span", {
     className: "text-stone-700"
-  }, syncState.status === 'error' ? 'Sync problem' : syncState.status === 'syncing' ? 'Syncing…' : syncState.last ? 'Synced ' + new Date(syncState.last).toLocaleString() : 'Connected')), syncState.error && /*#__PURE__*/React.createElement("p", {
+  }, syncState.status === 'error' ? 'Sync problem' : syncState.status === 'locked' ? 'Locked — passphrase needed on this device' : syncState.status === 'syncing' ? 'Syncing…' : syncState.last ? 'Synced ' + new Date(syncState.last).toLocaleString() : 'Connected')), syncState.error && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-red-700 mt-1"
-  }, syncState.error), /*#__PURE__*/React.createElement("div", {
+  }, syncState.error), syncState.status === 'locked' ? /*#__PURE__*/React.createElement(SyncUnlock, {
+    onUnlock: onUnlock
+  }) : Sync.encrypted() ? /*#__PURE__*/React.createElement(EncryptedStatus, null) : /*#__PURE__*/React.createElement(EncryptionSetup, {
+    onSetUp: onSetUpEncryption
+  }), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-2 mt-2"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: onSyncNow,
@@ -22642,10 +23906,214 @@ function SyncPanel({
     className: "flex-1 border border-stone-300 rounded-md py-2 text-sm font-medium hover:bg-stone-100"
   }, "Turn off here")), /*#__PURE__*/React.createElement("p", {
     className: "text-[11px] text-stone-400 mt-1"
-  }, "Changes upload a few seconds after you make them, and download when the app opens."), /*#__PURE__*/React.createElement(RestorePanel, {
+  }, "Changes upload a few seconds after you make them, and download when the app opens."), syncState.status !== 'locked' && /*#__PURE__*/React.createElement(RestorePanel, {
     onMerge: onRestoreMerge,
     onReplace: onRestoreReplace
   })));
+}
+
+// A passphrase box with a show/hide switch. Kept off autofill: this is not a
+// website password and should not end up in a password manager by accident.
+function PassphraseInput({
+  value,
+  onChange,
+  placeholder,
+  autoFocus,
+  label
+}) {
+  const [show, setShow] = useState(false);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "relative"
+  }, /*#__PURE__*/React.createElement("input", {
+    type: show ? 'text' : 'password',
+    value: value,
+    onChange: e => onChange(e.target.value),
+    placeholder: placeholder,
+    autoFocus: autoFocus,
+    "aria-label": label || placeholder,
+    autoComplete: "off",
+    autoCapitalize: "off",
+    autoCorrect: "off",
+    spellCheck: false,
+    className: "w-full border border-stone-300 rounded-md px-3 py-2 pr-14 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
+  }), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => setShow(v => !v),
+    className: "absolute right-2 top-2 text-xs text-stone-500 hover:text-stone-900"
+  }, show ? 'Hide' : 'Show'));
+}
+function EncryptionSetup({
+  onSetUp
+}) {
+  const [open, setOpen] = useState(false);
+  const [p1, setP1] = useState('');
+  const [p2, setP2] = useState('');
+  const [ack, setAck] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState('');
+  const [err, setErr] = useState('');
+  const problem = p1 || p2 ? passphraseProblem(p1, p2) : '';
+  async function go() {
+    setErr('');
+    if (passphraseProblem(p1, p2)) {
+      setErr(passphraseProblem(p1, p2));
+      return;
+    }
+    if (!ack) {
+      setErr('Tick the box to confirm you have saved your passphrase somewhere safe.');
+      return;
+    }
+    setBusy(true);
+    // On success this panel is replaced by the "Encrypted" view, which carries
+    // the confirmation; only a failure comes back here.
+    try {
+      await onSetUp(p1, setStep);
+    } catch (e) {
+      setErr(String(e.message || e));
+      setBusy(false);
+      setStep('');
+    }
+  }
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 border border-amber-200 bg-amber-50 rounded-md p-3",
+    "data-encryption-setup": true
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-sm font-medium text-stone-800"
+  }, "Your synced data is not encrypted"), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-600 mt-1"
+  }, "Anyone who got hold of the Gist's link could read it. Encryption locks it with a passphrase only you know, before it leaves this device."), !open ? /*#__PURE__*/React.createElement("button", {
+    onClick: () => setOpen(true),
+    className: "mt-2 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800"
+  }, "Set up encryption") : /*#__PURE__*/React.createElement("div", {
+    className: "mt-2 space-y-2"
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-600"
+  }, "Choose a passphrase of at least ", PASSPHRASE_MIN_LENGTH, " characters. A short sentence you will remember is best, e.g. four unrelated words. Use it nowhere else, and make it different from your app lock."), /*#__PURE__*/React.createElement(PassphraseInput, {
+    value: p1,
+    onChange: setP1,
+    placeholder: "Passphrase",
+    autoFocus: true
+  }), /*#__PURE__*/React.createElement(PassphraseInput, {
+    value: p2,
+    onChange: setP2,
+    placeholder: "Type it again"
+  }), problem && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-amber-800"
+  }, problem), /*#__PURE__*/React.createElement("label", {
+    className: "flex items-start gap-2 text-xs text-stone-700"
+  }, /*#__PURE__*/React.createElement("input", {
+    type: "checkbox",
+    checked: ack,
+    onChange: e => setAck(e.target.checked),
+    className: "mt-0.5"
+  }), /*#__PURE__*/React.createElement("span", null, "I have written this passphrase down somewhere safe. I understand that if I lose it, the synced copy cannot be opened by anyone. The copies on my devices are not affected.")), err && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-red-700"
+  }, err), /*#__PURE__*/React.createElement("button", {
+    onClick: go,
+    disabled: busy,
+    className: "w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-50"
+  }, busy ? step || 'Working…' : 'Encrypt my synced data'), !busy && /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      setOpen(false);
+      setErr('');
+    },
+    className: "w-full text-sm text-stone-500 py-1"
+  }, "Not now")));
+}
+function SyncUnlock({
+  onUnlock
+}) {
+  const [p, setP] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  async function go() {
+    if (!p) return;
+    setBusy(true);
+    setErr('');
+    try {
+      await onUnlock(p);
+      setP('');
+    } catch (e) {
+      setErr(e.code === 'WRONG_PASSPHRASE' ? 'That passphrase does not unlock your data. Check for typos and capitals.' : String(e.message || e));
+    }
+    setBusy(false);
+  }
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 border border-amber-200 bg-amber-50 rounded-md p-3",
+    "data-sync-unlock": true
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-sm font-medium text-stone-800"
+  }, "Enter your passphrase"), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-600 mt-1"
+  }, "Your synced data is encrypted. Enter the passphrase once on this device and it will be remembered here. Anything you change meanwhile is kept on this device and uploads after you unlock."), /*#__PURE__*/React.createElement("div", {
+    className: "mt-2"
+  }, /*#__PURE__*/React.createElement(PassphraseInput, {
+    value: p,
+    onChange: setP,
+    placeholder: "Passphrase"
+  })), err && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-red-700 mt-1"
+  }, err), /*#__PURE__*/React.createElement("button", {
+    onClick: go,
+    disabled: busy || !p,
+    className: "mt-2 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-50"
+  }, busy ? 'Unlocking…' : 'Unlock'));
+}
+function EncryptedStatus() {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 border border-emerald-200 bg-emerald-50 rounded-md p-3",
+    "data-encrypted-status": true
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-sm font-medium text-emerald-800"
+  }, "Encryption is on"), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-700 mt-1"
+  }, "Your synced data and backups are locked with your passphrase. The copy on GitHub cannot be read without it."), /*#__PURE__*/React.createElement(OldCopyCard, null));
+}
+
+// The emptied, readable Gist from before encryption. Its latest version holds
+// nothing, but GitHub keeps every earlier version — those still contain the
+// readable data until the Gist is deleted.
+function OldCopyCard() {
+  const [oldId, setOldId] = useState(() => Sync.oldGistId());
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [deleted, setDeleted] = useState(false);
+  if (deleted) return /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-emerald-800 mt-2"
+  }, "The old unencrypted copy has been deleted from GitHub.");
+  if (!oldId) return null;
+  async function go() {
+    setBusy(true);
+    setErr('');
+    try {
+      await deleteOldSyncGist();
+      setOldId('');
+      setDeleted(true);
+    } catch (e) {
+      setErr(String(e.message || e));
+    }
+    setBusy(false);
+  }
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 pt-3 border-t border-stone-200",
+    "data-old-copy": true
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-xs font-medium text-stone-800"
+  }, "One step left: delete the old unencrypted copy"), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-600 mt-1"
+  }, "GitHub keeps every earlier version of a Gist, so your old readable data still exists there. Do this once your other devices have opened the app and show ", /*#__PURE__*/React.createElement("em", null, "Encrypted"), ". It cannot be undone, but your data itself is safe in the new encrypted copy and on your devices."), err && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-red-700 mt-1"
+  }, err), /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      if (confirm) go();else setConfirm(true);
+    },
+    disabled: busy,
+    className: `mt-2 w-full rounded-md py-2 text-sm font-medium disabled:opacity-50 ${confirm ? 'bg-red-700 text-white hover:bg-red-800' : 'border border-stone-300 hover:bg-stone-100'}`
+  }, busy ? 'Deleting…' : confirm ? 'Yes — permanently delete the old copy' : 'Delete the old unencrypted copy'), confirm && !busy && /*#__PURE__*/React.createElement("button", {
+    onClick: () => setConfirm(false),
+    className: "w-full text-sm text-stone-500 py-1"
+  }, "Cancel"));
 }
 function RestorePanel({
   onMerge,
@@ -23030,7 +24498,9 @@ function SettingsModal({
   lockVersion,
   onRestoreMerge,
   onRestoreReplace,
-  onShowChangelog
+  onShowChangelog,
+  onSetUpEncryption,
+  onUnlockSync
 }) {
   const [apiKey, setApiKey] = useState(() => Local.get('anthropic-api-key') || '');
   const [showKey, setShowKey] = useState(false);
@@ -23040,6 +24510,9 @@ function SettingsModal({
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportOutcome, setExportOutcome] = useState('');
+  const [lockedBackup, setLockedBackup] = useState(null); // an encrypted backup waiting for its passphrase
+  const [backupPass, setBackupPass] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
   const importInputRef = React.useRef(null);
   function saveKey() {
     Local.set('anthropic-api-key', apiKey.trim());
@@ -23059,14 +24532,32 @@ function SettingsModal({
       build: BUILD_STAMP,
       people
     };
-    const content = JSON.stringify(blob, null, 2);
-    const result = await saveFileToChosenLocation(content, 'spinning-plates-backup.json', 'application/json');
+    // With encryption on, a backup is sealed with the same passphrase as sync:
+    // a file left in Downloads or a cloud drive is as unreadable as the Gist.
+    let content, name;
+    if (Sync.encrypted()) {
+      const k = await SyncKeyStore.get();
+      if (!k) {
+        setExportBusy(false);
+        setExportOutcome('Unlock sync with your passphrase first — backups are encrypted with it.');
+        return;
+      }
+      content = JSON.stringify({
+        ...(await sealData(blob, k.key, k.salt)),
+        kind: 'backup'
+      });
+      name = 'spinning-plates-backup-encrypted.json';
+    } else {
+      content = JSON.stringify(blob, null, 2);
+      name = 'spinning-plates-backup.json';
+    }
+    const result = await saveFileToChosenLocation(content, name, 'application/json');
     setExportBusy(false);
     if (result === 'cancelled') return; // he backed out — nothing was saved, so the nag stays live
     Local.set('rt:last-export', TODAY());
     if (onExported) onExported(TODAY());
-    setExportOutcome(result === 'saved' ? 'Saved.' : 'Downloaded.');
-    setTimeout(() => setExportOutcome(''), 2500);
+    setExportOutcome((result === 'saved' ? 'Backup saved' : 'Backup downloaded') + (Sync.encrypted() ? ', encrypted with your passphrase.' : '. This file is not encrypted — keep it somewhere private, or set up encryption under Sync.'));
+    setTimeout(() => setExportOutcome(''), 8000);
   }
   function handleImportFile(e) {
     const file = e.target.files && e.target.files[0];
@@ -23074,26 +24565,63 @@ function SettingsModal({
     if (!file) return;
     setImportErr('');
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
+      let parsed;
       try {
-        const parsed = JSON.parse(reader.result);
-        const people2 = Array.isArray(parsed) ? parsed : parsed.people;
-        if (!Array.isArray(people2)) throw new Error('bad shape');
-        // Don't touch anything yet — show what this file would do first.
-        const incoming = people2.map(backfillPerson);
-        const preview = mergePeopleLists(people, incoming);
-        setPending({
-          incoming,
-          preview,
-          exportedAt: parsed.exportedAt || ''
-        });
-        setConfirmReplace(false);
+        parsed = JSON.parse(reader.result);
       } catch (err) {
         setImportErr('Could not read that file — expecting a backup exported from this app.');
+        return;
       }
+      if (isEncryptedEnvelope(parsed)) {
+        // Try this device's key first; ask for the passphrase only if it doesn't fit.
+        const k = await SyncKeyStore.get();
+        if (k && bytesToB64(k.salt) === parsed.kdf.salt) {
+          try {
+            acceptBackup(await openData(parsed, k.key));
+            return;
+          } catch (e) {/* fall through to asking */}
+        }
+        setLockedBackup(parsed);
+        setBackupPass('');
+        return;
+      }
+      acceptBackup(parsed);
     };
     reader.onerror = () => setImportErr('Could not read that file.');
     reader.readAsText(file);
+  }
+  function acceptBackup(parsed) {
+    try {
+      const people2 = Array.isArray(parsed) ? parsed : parsed.people;
+      if (!Array.isArray(people2)) throw new Error('bad shape');
+      // Don't touch anything yet — show what this file would do first.
+      const incoming = people2.map(backfillPerson);
+      const preview = mergePeopleLists(people, incoming);
+      setPending({
+        incoming,
+        preview,
+        exportedAt: parsed.exportedAt || ''
+      });
+      setConfirmReplace(false);
+      setLockedBackup(null);
+    } catch (err) {
+      setImportErr('Could not read that file — expecting a backup exported from this app.');
+    }
+  }
+  async function openLockedBackup() {
+    setBackupBusy(true);
+    setImportErr('');
+    try {
+      const {
+        key
+      } = await keyForEnvelope(lockedBackup, backupPass);
+      acceptBackup(await openData(lockedBackup, key));
+      setBackupPass('');
+    } catch (e) {
+      setImportErr(e.code === 'WRONG_PASSPHRASE' ? 'That passphrase does not open this backup.' : String(e.message || e));
+    }
+    setBackupBusy(false);
   }
   async function doMerge() {
     await onImportData(pending.preview.people);
@@ -23162,7 +24690,7 @@ function SettingsModal({
     className: "flex-1 flex items-center justify-center gap-1.5 border border-stone-300 rounded-md py-2 text-sm font-medium hover:bg-stone-100 disabled:opacity-60"
   }, /*#__PURE__*/React.createElement(Download, {
     className: "w-4 h-4"
-  }), " ", exportBusy ? 'Waiting…' : exportOutcome || 'Export backup'), /*#__PURE__*/React.createElement("button", {
+  }), " ", exportBusy ? 'Waiting…' : 'Export backup'), /*#__PURE__*/React.createElement("button", {
     onClick: () => importInputRef.current && importInputRef.current.click(),
     className: "flex-1 flex items-center justify-center gap-1.5 border border-stone-300 rounded-md py-2 text-sm font-medium hover:bg-stone-100"
   }, /*#__PURE__*/React.createElement(Upload, {
@@ -23173,9 +24701,30 @@ function SettingsModal({
     accept: "application/json,.json",
     className: "hidden",
     onChange: handleImportFile
-  })), importErr && /*#__PURE__*/React.createElement("p", {
+  })), exportOutcome && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-600 mt-2",
+    "data-export-outcome": true
+  }, exportOutcome), importErr && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-red-700 mt-2"
-  }, importErr), pending && /*#__PURE__*/React.createElement("div", {
+  }, importErr), lockedBackup && /*#__PURE__*/React.createElement("div", {
+    className: "mt-2 border border-amber-200 bg-amber-50 rounded-md p-3",
+    "data-locked-backup": true
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-stone-800"
+  }, "This backup is encrypted. Enter the passphrase it was saved with."), /*#__PURE__*/React.createElement("div", {
+    className: "mt-2"
+  }, /*#__PURE__*/React.createElement(PassphraseInput, {
+    value: backupPass,
+    onChange: setBackupPass,
+    placeholder: "Passphrase"
+  })), /*#__PURE__*/React.createElement("button", {
+    onClick: openLockedBackup,
+    disabled: backupBusy || !backupPass,
+    className: "mt-2 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-50"
+  }, backupBusy ? 'Opening…' : 'Open backup'), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setLockedBackup(null),
+    className: "w-full text-sm text-stone-500 py-1"
+  }, "Cancel")), pending && /*#__PURE__*/React.createElement("div", {
     className: "mt-3 border border-stone-300 rounded-md p-3 bg-stone-50"
   }, /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-stone-800 font-medium"
@@ -23212,7 +24761,9 @@ function SettingsModal({
     onDisconnect: onDisconnectSync,
     onSyncNow: onSyncNow,
     onRestoreMerge: onRestoreMerge,
-    onRestoreReplace: onRestoreReplace
+    onRestoreReplace: onRestoreReplace,
+    onSetUpEncryption: onSetUpEncryption,
+    onUnlock: onUnlockSync
   }), (() => {
     let last = null;
     try {

@@ -31,18 +31,18 @@ const {boot,check,done}=require('./harness');
   const T=w.toClockValue;
   check(T('8pm')==='20:00'&&T('8 PM')==='20:00'&&T('7.30pm')==='19:30'&&T('12am')==='00:00'&&T('19:15')==='19:15','toClockValue: 8pm, 8 PM, 7.30pm, 12am, 19:15');
   check(T('table for 2')===''&&T('Saturday')===''&&T('25pm')===''&&T('meet at 6')==='','toClockValue rejects bare numbers and nonsense');
-  // ---- UI: Annette with a logged date and a stale stored suggestion ----
+  // ---- UI: Rowan with a logged date and a stale stored suggestion ----
   console.log('ui');
-  const annette={id:'p-ann',name:'Annette',stage:'Dating',dates:[D({notes:'From chat import'})],
+  const rowan={id:'p-row',name:'Rowan',stage:'Dating',dates:[D({notes:'From chat import'})],
     dateSuggestions:[{key:'2026 11 28 kaph',id:'sug-x',date:'2026-11-28',dayText:'Saturday',timeText:'',venue:'Kaph',activity:'',status:'agreed',proposedBy:'her'}]};
-  const u=boot([annette]);await u.wait(400);
-  await u.click(u.byText('button',/Annette/));
+  const u=boot([rowan]);await u.wait(400);
+  await u.click(u.byText('button',/Rowan/));
   await u.wait(200);
   const txt=u.root().textContent;
   check(/Update to your date on 2026-11-28/.test(txt),'stale suggestion shows as an update to the existing date');
   check(!/Add to history/.test(txt),'no "Add to history" button for it');
   await u.click(u.byText('button',/^\s*Update date\s*$/));await u.wait(200);
-  let s=u.stored().find(p=>p.id==='p-ann');
+  let s=u.stored().find(p=>p.id==='p-row');
   check(s.dates.length===1,'still exactly one date after accepting ('+s.dates.length+')');
   check(s.dates[0].location==='Kaph','venue applied to the existing date');
   check((s.dateSuggestions||[]).length===0,'suggestion cleared');

@@ -12,6 +12,12 @@ exports.boot=function(seed,opts={}){
       w.URL.createObjectURL=f=>f.__dataUrl||'data:,';w.URL.revokeObjectURL=()=>{};
       if(opts.apiKey)w.localStorage.setItem('anthropic-api-key',opts.apiKey);
       if(seed)w.localStorage.setItem('rt:people-list',JSON.stringify(seed));
+      Object.entries(opts.local||{}).forEach(([k,v])=>w.localStorage.setItem(k,v));
+      // jsdom has no Web Crypto subtle or compression streams: plug in Node's real
+      // implementations (the same standard browsers implement), never a fake.
+      const nc=require('crypto').webcrypto;
+      if(!w.crypto.subtle)Object.defineProperty(w.crypto,'subtle',{value:nc.subtle,configurable:true});
+      if(opts.compression!==false){w.CompressionStream=globalThis.CompressionStream;w.DecompressionStream=globalThis.DecompressionStream;}
     }});
   const w=dom.window,doc=w.document;
   const root=()=>doc.getElementById('root');
