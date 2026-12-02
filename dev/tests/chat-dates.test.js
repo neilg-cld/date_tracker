@@ -20,6 +20,7 @@ function mkApi({dividers,events=[]}){
   const reply=o=>({ok:true,status:200,json:async()=>({content:[{type:'text',text:JSON.stringify(o)}],stop_reason:'end_turn'})});
   return async(w,url,init)=>{const body=JSON.parse(init.body);const blocks=body.messages[0].content;const prompt=blocks.filter(b=>b.type==='text').map(b=>b.text).join('\n');
     const panels=blocks.filter(b=>b.type==='text').map(b=>(b.text.match(/Panel (\d+)/)||[])[1]).filter(Boolean).map(Number);
+    if(/You are condensing his private record/.test(prompt)){const ds=[...prompt.matchAll(/^DAY (\d{4}-\d{2}-\d{2}):/gm)].map(m=>m[1]);return reply({days:ds.map(d=>({date:d,summary:'Short sentence for '+d+'.',remember:['One thing'],followUp:null}))});}
     if(/Your ONLY job is to find dates/.test(prompt))return reply({markers:dividers.filter(d=>panels.includes(d.panel)).map(d=>({panel:d.panel,label:d.label,date:d.guess})),yearEvidence:null});
     if(/SPLIT THE CHAT INTO SESSIONS/.test(prompt)){
       const ses=dividers.filter(d=>panels.includes(d.panel)).map(d=>({panel:d.panel,dayLabel:d.label,date:d.guess,summary:'You and she talked about '+d.topic+'.',facts:['She mentioned '+d.topic],points:[{from:'she',point:'She talked about '+d.topic,timeLabel:'20:1'+d.panel}]}));
@@ -55,6 +56,7 @@ const person=(extra={})=>({id:'p1',name:'Test Contact',stage:'Talking Stage',dat
   check((s.conversationDays||[]).length===1&&s.conversationDays[0].date===YESTERDAY,'the chat is filed on yesterday ('+YESTERDAY+'), not today — got '+(s.conversationDays||[]).map(d=>d.date).join(','));
   check(s.conversationLog.every(p=>p.date===YESTERDAY),'every line carries yesterday\'s date');
   check(s.lastContact===YESTERDAY,'last contact is yesterday');
+  check(s.conversationDays[0].condensed==='model'&&s.conversationDays[0].headline==='Short sentence for '+YESTERDAY+'.'&&s.conversationDays[0].highlights.length===1,'the import condenses the day it touched: one sentence, one highlight');
   check((s.dateSuggestions||[]).length===1&&s.dateSuggestions[0].date===TODAY,'"tomorrow", said yesterday, becomes today ('+TODAY+') — not the reader\'s guess of '+dayOffset(1)+'; got '+((s.dateSuggestions||[])[0]||{}).date);
   check(/Chat covers .*?·?/.test(u.root().textContent)&&!u.errs.length,'notice shown, no runtime errors '+JSON.stringify(u.errs.slice(0,2)));
 
@@ -113,9 +115,10 @@ const person=(extra={})=>({id:'p1',name:'Test Contact',stage:'Talking Stage',dat
   // through the screen
   const v=boot([person({conversationDays:days,conversationLog:[...days[0].points,...days[1].points],lastContact:TODAY})]);await v.wait(400);
   await v.click(v.byText('button',/Test Contact/));await v.wait(200);
-  const wrong=[...v.root().querySelectorAll('button')].filter(b=>/Wrong day\?/.test(b.textContent));
-  check(wrong.length===2,'each chat day offers "Wrong day?"');
-  await v.click(wrong[1]);
+  await v.click(v.byText('button',/^\s*Full chat/));await v.wait(100);
+  const wrong=[...v.root().querySelectorAll('[data-full-chat] button')].filter(b=>/Wrong day\?/.test(b.textContent));
+  check(wrong.length===2,'each chat day on the Full chat screen offers "Wrong day?"');
+  await v.click(wrong[0]);
   const box=v.doc.querySelector('[data-move-day]');
   check(!!box&&box.querySelector('input[type=date]').value===YESTERDAY,'it offers the day before as the likely fix');
   await v.click(v.byText('[data-move-day] button',/^Move$/));await v.wait(300);

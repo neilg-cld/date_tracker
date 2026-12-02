@@ -21,6 +21,7 @@
 .inset-x-1{left:.25rem;right:.25rem}.pb-3{padding-bottom:.75rem}
 .italic{font-style:italic}
 .pr-14{padding-right:3.5rem}.right-2{right:.5rem}.top-2{top:.5rem}
+.z-10{z-index:10}
 .hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255/var(--tw-text-opacity,1))}.pb-2\.5{padding-bottom:.625rem}
 .pr-2\.5{padding-right:.625rem}
 .ml-1\.5{margin-left:.375rem}
@@ -1249,6 +1250,17 @@ function lastActivity(person) {
 
 // The most recent thing to happen at all — a logged message, a date, a booked
 // date coming up, or an explicit contact note. Used to order the home list.
+// How long ago, for "Last contact …": "today", "yesterday", a weekday within
+// the week, then "3 Dec". Weekday and month names keep their capitals.
+function pastDayLabel(iso) {
+  if (!iso) return '';
+  const n = daysBetween(iso, TODAY());
+  if (n <= 0) return 'today';
+  if (n === 1) return 'yesterday';
+  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'long' });
+  return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+
 function activityRank(person) {
   const dates = (person.dates || []).map(d => d.date).filter(Boolean);
   const candidates = [lastActivity(person), person.lastContact, ...dates].filter(Boolean);
@@ -1424,6 +1436,95 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "facts": array of short strings — the things worth remembering, written to him: what she revealed about her life, work, family, plans or opinions; anything you agreed, arranged or declined; questions left unanswered. Concrete only. Leave OUT greetings, weather, compliments and other small talk. Empty array if it was all small talk.
 }
 Work only from the lines given. Do not invent anything. Respond with the JSON object only.`;
+
+// ---------- Condensing chat days ----------
+// A long chat is read in sections, and a day that spans several sections came
+// back as several summaries and several fact lists, all kept. This pass looks at
+// each day as a whole — after everything is merged — and keeps one sentence and
+// at most three things genuinely worth remembering. Nothing underneath is
+// deleted: the full notes and lines stay for the Full chat screen.
+const CONDENSE_MAX_HIGHLIGHTS = 3;
+const CONDENSE_DAYS_PER_CALL = 12;
+
+const DAY_CONDENSE_PROMPT = `You are condensing his private record of chats with a woman he is dating. For EACH day below you get the notes already taken from that day's messages. Write to him in the second person — "you" and "she", never "he" or "the user".
+
+For each day return:
+- "summary": ONE sentence, at most 20 words, on what the day amounted to — the gist and the temperature, not a list of topics. Good: "She opened up about her dad's illness and asked to see you this weekend." Bad: "You talked about work, the weather, her dad, weekend plans and a film."
+- "remember": AT MOST 3 short items (under 12 words each), only things he would want in his head before his next message or date with her. Be ruthless — most days deserve 0 or 1. Keep:
+  · something personal she disclosed (family, health, a worry, a hope, her past) — the kind of thing that is good to ask about later;
+  · names of the people in her life, and dates that matter to her (an interview Thursday, her sister's wedding);
+  · a plan, a commitment, or an invitation made, accepted or turned down — and anything left hanging;
+  · a preference that should shape a date (doesn't drink, vegetarian, hates crowds, loves sea swims);
+  · a boundary she set, or a clear change in her interest — she started initiating, went quiet, cooled, warmed up.
+  Leave out: small talk, compliments, flirting, logistics already settled, things YOU said unless they are a promise you made, and ANYTHING already listed under "Already remembered" — even reworded.
+- "followUp": string or null — one thing worth asking or doing next because of this day ("Ask how the interview went on Thursday"). Null unless there is something real.
+
+Respond with ONLY a JSON object, no other text:
+{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null}]}
+Return every date you were given, in the same order. Work only from the notes given. Do not invent anything.`;
+
+function dayNotesForCondense(day) {
+  const lines = [];
+  (day.summaries || (day.summary ? [day.summary] : [])).forEach(t => lines.push('summary: ' + t));
+  (day.sheShared || []).forEach(t => lines.push('she shared: ' + t));
+  (day.iShared || []).forEach(t => lines.push('you shared: ' + t));
+  (day.agreed || []).forEach(t => lines.push('agreed: ' + t));
+  (day.facts || []).forEach(t => lines.push('note: ' + t));
+  (day.points || []).slice(0, 30).forEach(p => lines.push((p.from === 'me' ? 'you: ' : 'she: ') + p.point));
+  return lines;
+}
+
+// Without the model (offline, or the call failed): the first summary sentence
+// and the first few notes, so the screen is still short. Marked so a later
+// "Tidy up" can do it properly.
+function condenseDayLocally(day) {
+  const first = String((day.summaries && day.summaries[0]) || day.summary || '').trim();
+  const sentence = (first.match(/^[^.!?]*[.!?]/) || [first])[0].trim();
+  const pool = [...(day.agreed || []), ...(day.sheShared || []), ...(day.facts || [])];
+  const highlights = [];
+  pool.forEach(t => { if (highlights.length < CONDENSE_MAX_HIGHLIGHTS && !highlights.some(h => normaliseMsg(h) === normaliseMsg(t))) highlights.push(t); });
+  return { ...day, headline: sentence, highlights, followUp: day.followUp || '', condensed: 'local' };
+}
+
+function dayNeedsCondense(day) {
+  if (!day || day.condensed === 'model') return false;
+  return !!((day.points || []).length || (day.facts || []).length || (day.sheShared || []).length || (day.summaries || []).length > 0 || day.summary);
+}
+
+// Condense the given dates of a person's days. Highlights already kept on
+// earlier days are passed along, so the same fact is not "remembered" twice.
+async function condenseDays(days, dates, personName, onProgress) {
+  const all = [...(days || [])].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const want = new Set(dates);
+  const todo = all.filter(d => want.has(d.date));
+  const byDate = new Map(all.map(d => [d.date, d]));
+  for (let i = 0; i < todo.length; i += CONDENSE_DAYS_PER_CALL) {
+    const chunk = todo.slice(i, i + CONDENSE_DAYS_PER_CALL);
+    if (onProgress) onProgress('Condensing ' + (i + chunk.length) + ' of ' + todo.length + ' days…');
+    const known = [];
+    all.forEach(d => {
+      if (d.date >= chunk[0].date) return;
+      (byDate.get(d.date).highlights || []).forEach(h => known.push(h));
+    });
+    const text = 'Conversation with ' + (personName || 'her') + '.\n\n'
+      + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '')
+      + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n')
+      + '\n\n' + DAY_CONDENSE_PROMPT;
+    const res = await callVision([{ type: 'text', text }], 2500);
+    const got = new Map((Array.isArray(res && res.days) ? res.days : []).filter(x => x && x.date).map(x => [x.date, x]));
+    chunk.forEach(d => {
+      const r = got.get(d.date);
+      if (!r) { byDate.set(d.date, condenseDayLocally(byDate.get(d.date))); return; }
+      const seen = new Set(known.map(normaliseMsg));
+      const highlights = (Array.isArray(r.remember) ? r.remember : []).map(x => String(x || '').trim()).filter(Boolean)
+        .filter(x => { const k = normaliseMsg(x); if (seen.has(k)) return false; seen.add(k); return true; })
+        .slice(0, CONDENSE_MAX_HIGHLIGHTS);
+      const headline = String(r.summary || '').trim() || condenseDayLocally(d).headline;
+      byDate.set(d.date, { ...byDate.get(d.date), headline, highlights, followUp: String(r.followUp || '').trim(), condensed: 'model' });
+    });
+  }
+  return all.map(d => byDate.get(d.date));
+}
 
 async function summariseDay(day, personName) {
   const lines = (day.points || []).map(p => (p.from === 'me' ? 'Me: ' : 'She: ') + p.point).join('\n');
@@ -4028,6 +4129,7 @@ function moveConversationDay(days, fromDate, toDate) {
     points: union(tgt.points, moved.points, pointKey),
   };
   merged.summary = merged.summaries.join(' ');
+  merged.condensed = false;       // two days' notes now share one day: tidy again
   return rest.map(d => (d === tgt ? merged : d)).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 }
 
@@ -4811,7 +4913,9 @@ function buildCoachContext(person, brief) {
     if (shown.length < chron.length) lines.push('  (' + (chron.length - shown.length) + ' earlier entries omitted)');
     shown.forEach(item => {
       if (item.kind === 'chat') {
-        lines.push('  ' + (item.date || 'undated') + ' MESSAGES — ' + (item.day.summary || 'no summary'));
+        lines.push('  ' + (item.date || 'undated') + ' MESSAGES — ' + (item.day.headline || item.day.summary || 'no summary'));
+        (item.day.highlights || []).forEach(h => lines.push('      worth remembering: ' + h));
+        if (item.day.followUp) lines.push('      follow up: ' + item.day.followUp);
         if (!brief) {
           (item.day.sheShared || []).forEach(f => lines.push('      she told you: ' + f));
           (item.day.iShared || []).forEach(f => lines.push('      you told her: ' + f));
@@ -5652,12 +5756,22 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.7.1';
+const APP_VERSION = '3.8.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '3.8.0', date: '2026-12-02', changes: [
+      ['changed', 'Each chat day is now one sentence and at most three things worth remembering, plus a follow-up when there is one. A long chat used to leave a separate summary and note list for every section it was read in, all stacked up'],
+      ['changed', '"Worth remembering" is now picky: things you would want in your head before the next message or date — what she disclosed, people and dates in her life, plans and promises, preferences that shape a date, a boundary or a shift in interest. Nothing already remembered from an earlier day is repeated'],
+      ['added', 'Full chat screen: every day newest first, with all the original notes, the message lines, deleting a line and "Wrong day?". Nothing was removed, only moved off the main page'],
+      ['changed', 'The person page shows the latest five timeline entries, with "Show earlier" for the rest'],
+      ['added', 'Tidy up: older long chat days can be condensed in one tap'],
+      ['fixed', 'The home list said "Active saturday" for someone whose date is on Saturday: a booked date counted as activity. It now shows the last real contact, and nothing for a match with no contact yet'],
+    ],
+  },
   {
     version: '3.7.1', date: '2026-12-02', changes: [
       ['fixed', 'Chats were filed on the wrong day when the screenshot was taken on an earlier day than the import: the chat reader turned "Today" and "Yesterday" into dates using the day of the import, and that guess overrode the date you confirmed. The app now dates every "Today", "Yesterday" and weekday divider itself, from the day the screenshot was taken, and only keeps a date from the reader when it is printed in the chat'],
@@ -6898,6 +7012,23 @@ function RelationshipTracker() {
     setCoachBusy(false);
   }
 
+  // Condense every day not yet done by the model: older long write-ups, days
+  // shortened locally, and days combined by a move.
+  async function tidyChatDays() {
+    if (!selected) return;
+    const dates = (selected.conversationDays || []).filter(dayNeedsCondense).map(d => d.date);
+    if (!dates.length) return;
+    try {
+      const days = await condenseDays(selected.conversationDays, dates, selected.name, setNotice);
+      await persist(peopleRef.current.map(p => p.id === selected.id
+        ? { ...p, conversationDays: days, conversationLog: flattenDays(days) } : p));
+      setNotice(dates.length + ' day' + (dates.length === 1 ? '' : 's') + ' tidied.');
+    } catch (e) {
+      setNotice('');
+      setError(friendlyExtractError(e) || 'Could not tidy the chat right now.');
+    }
+  }
+
   // Backfill written summaries for days that only have raw lines.
   async function rebuildDaySummaries() {
     if (!selected) return;
@@ -7192,7 +7323,9 @@ function RelationshipTracker() {
     const markers = reanchorMarkers(payload.dateMarkers, confirmedDate);
     const incoming = datedSessions(payload.sessions, confirmedDate, markers);
     const knownKeys = existingPointKeys(target.conversationLog);
-    const { days, addedFacts, addedPoints, dropped } = mergeSessions(target.conversationDays, incoming, knownKeys);
+    const merged0 = mergeSessions(target.conversationDays, incoming, knownKeys);
+    let days = merged0.days;
+    const { addedFacts, addedPoints, dropped } = merged0;
 
     if (!addedPoints && !addedFacts) {
       const why = dropped
@@ -7209,6 +7342,20 @@ function RelationshipTracker() {
       return { added: 0, dropped };
     }
 
+    // One pass over each day the chat touched: a single sentence and at most
+    // three things worth remembering, instead of every section's notes stacked up.
+    const touched = Array.from(new Set(incoming.map(x => x.date).filter(Boolean)));
+    let condensedNote = '';
+    try {
+      setChatProgress('Condensing the chat…');
+      days = await condenseDays(days, touched, target.name, setChatProgress);
+    } catch (e) {
+      if (e.code === 'NO_CREDIT' || e.code === 'NO_API_KEY' || e.code === 'BAD_API_KEY') condensedNote = ' ' + (friendlyExtractError(e) || '');
+      days = days.map(d => touched.includes(d.date) ? condenseDayLocally(d) : d);
+      condensedNote = condensedNote || ' Shortened locally — use Tidy up later for a better summary.';
+    } finally {
+      setChatProgress('');
+    }
     const timeline = flattenDays(days);
     const newPhone = (!target.phone && payload.phoneNumbers.length > 0) ? payload.phoneNumbers[0] : target.phone;
     // On a dating app you cannot message before matching, so the first message in
@@ -7253,7 +7400,7 @@ function RelationshipTracker() {
       + (payload.coverage && payload.coverage.missing && payload.coverage.missing.length
         ? ' Panels ' + payload.coverage.missing.join(', ') + ' could not be read after retrying — reimport that part of the chat.'
         : '')
-      + matchNote);
+      + matchNote + condensedNote);
     return { added: addedPoints, dropped };
   }
 
@@ -7907,8 +8054,9 @@ function RelationshipTracker() {
             onEditContact={(c) => setContactNote(c)}
             dateNotes={((selected.coachRead && selected.coachRead.dateNotes) || [])
               .reduce((acc, d) => { acc[d.date] = d.read; return acc; }, {})}
-            needsSummary={daysNeedingSummary(selected).length}
-            onSummarise={rebuildDaySummaries}
+            needsSummary={(selected.conversationDays || []).filter(dayNeedsCondense).length}
+            onSummarise={tidyChatDays}
+            personName={selected.name}
           />
 
         </div>
@@ -8185,7 +8333,11 @@ function RelationshipTracker() {
                       <span className="text-stone-500">
                         {completedCount ? completedCount + (completedCount === 1 ? ' date' : ' dates') : 'No dates yet'}
                       </span>
-                      {activityRank(p) && <span className="text-stone-400">Active {friendlyDay(activityRank(p)).toLowerCase()}</span>}
+                      {(p.conversationDays || []).length + (p.contactLog || []).length + (p.dates || []).filter(d => d.status === 'Completed').length > 0 && lastActivity(p) && (
+                        // Last real contact — never a date that hasn't happened yet, and
+                        // not just the match date. The list's ORDER still counts booked dates.
+                        <span className="text-stone-400">Last contact {pastDayLabel(lastActivity(p))}</span>
+                      )}
                       {avg !== null && (
                         <span className="flex items-center gap-1 font-semibold text-amber-600">
                           <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />{avg.toFixed(1)}
@@ -9845,12 +9997,17 @@ function readPercent(progress) {
   return 8;
 }
 
-function ConversationSection({ chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes, onMoveDay }) {
-  const items = chronology || [];
+// How many timeline entries the person page shows before "Show earlier".
+const TIMELINE_RECENT = 5;
+
+function ConversationSection({ chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes, onMoveDay, personName }) {
+  const allItems = chronology || [];
   const [busy, setBusy] = useState(false);
-  const [moving, setMoving] = useState(null);     // { from, to } while a day is being re-dated
+  const [showAll, setShowAll] = useState(false);
+  const [fullChat, setFullChat] = useState(null);   // null, or the date to open the Full chat screen at
+  const hidden = showAll ? 0 : Math.max(0, allItems.length - TIMELINE_RECENT);
+  const items = allItems.slice(hidden);
   const [err, setErr] = useState('');
-  const [openDetail, setOpenDetail] = useState({});
   const inputRef = React.useRef(null);
 
   async function takeFiles(files) {
@@ -9876,8 +10033,9 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
   // pasting text into a note.
   const intake = useImageIntake(takeFiles, !busy);
 
-  const hasChat = items.some(x => x.kind === 'chat');
+  const hasChat = allItems.some(x => x.kind === 'chat');
   const lastIndex = items.length - 1;
+  const chatDays = allItems.filter(x => x.kind === 'chat').map(x => x.day);
 
   return (
     <div {...intake.handlers}
@@ -9918,20 +10076,20 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
 
       {hasChat && (
         <div className="flex items-center gap-2 mb-3">
-          <button onClick={onClear}
-            className="text-xs text-stone-600 border border-stone-300 rounded px-2 py-1 hover:bg-stone-100">
-            Clear chat &amp; reimport
+          <button onClick={() => setFullChat('top')}
+            className="text-xs font-medium text-stone-800 border border-stone-300 rounded px-2 py-1 hover:bg-stone-100">
+            Full chat ({chatDays.length} day{chatDays.length === 1 ? '' : 's'})
           </button>
         </div>
       )}
 
       {needsSummary > 0 && (
-        <div className="mb-3 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 flex items-center justify-between gap-3">
+        <div className="mb-3 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 flex items-center justify-between gap-3" data-tidy>
           <p className="text-sm text-amber-900">
-            {needsSummary} day{needsSummary === 1 ? '' : 's'} logged before summaries existed — only raw lines.
+            {needsSummary} chat day{needsSummary === 1 ? ' has a' : 's have'} long write-up{needsSummary === 1 ? '' : 's'}.
           </p>
           <button onClick={onSummarise}
-            className="shrink-0 text-sm font-medium text-amber-900 underline">Summarise</button>
+            className="shrink-0 text-sm font-medium text-amber-900 underline">Tidy up</button>
         </div>
       )}
 
@@ -9939,10 +10097,16 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
         <p className="text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2 mb-3">{summary}</p>
       )}
 
-      {items.length === 0 ? (
+      {allItems.length === 0 ? (
         <p className="text-sm text-stone-500">Nothing logged yet.</p>
       ) : (
         <div className="space-y-2">
+          {hidden > 0 && (
+            <button onClick={() => setShowAll(true)}
+              className="w-full text-xs text-stone-500 border border-dashed border-stone-300 rounded-md py-1.5 hover:bg-stone-50">
+              Show {hidden} earlier entr{hidden === 1 ? 'y' : 'ies'}
+            </button>
+          )}
           {items.map((item, i) => {
             const prev = i > 0 ? items[i - 1] : null;
             const gap = prev && prev.date && item.date ? daysBetween(prev.date, item.date) : 0;
@@ -9968,96 +10132,7 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
                     coachNote={(dateNotes || {})[item.entry.date] || ''}
                   />
                 ) : (
-                  <div className={`rounded-lg border p-3 ${isLatest ? 'border-stone-900 bg-stone-50' : 'border-stone-200'}`}>
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-xs font-semibold text-stone-700">
-                        {item.date ? formatDayLabel(item.date) : 'Undated'}
-                        <span className="font-normal text-stone-400"> · messages</span>
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {isLatest && (
-                          <span className="text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5">
-                            Most recent
-                          </span>
-                        )}
-                        {onMoveDay && item.date && !(moving && moving.from === item.date) && (
-                          <button onClick={() => setMoving({ from: item.date, to: shiftDate(item.date, -1) })}
-                            className="text-[11px] text-stone-500 underline hover:text-stone-900">Wrong day?</button>
-                        )}
-                      </div>
-                    </div>
-                    {moving && moving.from === item.date && (
-                      <div className="mb-2 border border-stone-200 bg-white rounded-md p-2" data-move-day>
-                        <p className="text-xs text-stone-600 mb-1.5">Move everything from {formatDayLabel(item.date)} to:</p>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <input type="date" value={moving.to} max={TODAY()} aria-label="Move to date"
-                            onChange={e => setMoving(m => ({ ...m, to: e.target.value }))}
-                            className="border border-stone-300 rounded-md px-2 py-1 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
-                          <button disabled={!moving.to || moving.to === moving.from}
-                            onClick={async () => { const m = moving; setMoving(null); await onMoveDay(m.from, m.to); }}
-                            className="text-xs bg-stone-900 text-white rounded px-2.5 py-1 disabled:opacity-50">Move</button>
-                          <button onClick={() => setMoving(null)} className="text-xs text-stone-500 px-1.5 py-1">Cancel</button>
-                        </div>
-                        <p className="text-[11px] text-stone-400 mt-1">If that day already has messages, the two are combined.</p>
-                      </div>
-                    )}
-
-                    {item.day.summary && <p className="text-sm text-stone-800">{item.day.summary}</p>}
-
-                    {(() => {
-                      const legacy = (item.day.facts || []).filter(f =>
-                        !(item.day.sheShared || []).includes(f) && !(item.day.iShared || []).includes(f) && !(item.day.agreed || []).includes(f));
-                      const groups = [
-                        ['She told you', item.day.sheShared || [], 'text-emerald-700'],
-                        ['You told her', item.day.iShared || [], 'text-stone-500'],
-                        ['Agreed', item.day.agreed || [], 'text-stone-700'],
-                        ['Worth remembering', legacy, 'text-stone-500'],
-                      ].filter(g => g[1].length);
-                      if (!groups.length) return null;
-                      return (
-                        <div className="mt-2 space-y-1.5">
-                          {groups.map(([label, items, colour]) => (
-                            <div key={label}>
-                              <div className={`text-[10px] uppercase tracking-wide ${colour}`}>{label}</div>
-                              <ul className="mt-0.5">
-                                {items.map((f, n) => (
-                                  <li key={n} className="text-sm text-stone-800 flex gap-1.5">
-                                    <span className="text-stone-300 shrink-0">·</span><span>{f}</span>
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          ))}
-                        </div>
-                      );
-                    })()}
-
-                    {(item.day.points || []).length > 0 && (
-                      <>
-                        <button
-                          onClick={() => setOpenDetail(o => ({ ...o, [key]: !o[key] }))}
-                          className="mt-2 text-xs text-stone-500 hover:text-stone-800">
-                          {openDetail[key] ? 'Hide' : 'Show'} detail ({item.day.points.length} line{item.day.points.length === 1 ? '' : 's'})
-                        </button>
-                        {openDetail[key] && (
-                          <div className="mt-2 space-y-1 border-t border-stone-200 pt-2">
-                            {item.day.points.map(p => (
-                              <div key={p.id} className="flex items-start gap-2 text-sm">
-                                <span className={`text-[10px] font-semibold uppercase tracking-wide shrink-0 w-7 pt-0.5 ${
-                                  p.from === 'me' ? 'text-stone-400' : 'text-emerald-700'
-                                }`}>{p.from === 'me' ? 'Me' : 'She'}</span>
-                                <span className="text-stone-700 flex-1 min-w-0">{p.point}</span>
-                                {p.timeLabel && <span className="text-[10px] text-stone-300 pt-1 shrink-0">{p.timeLabel}</span>}
-                                <button onClick={() => onDelete(p.id)} className="p-0.5 text-stone-300 hover:text-red-700 shrink-0">
-                                  <Trash2 className="w-3 h-3" />
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
+                  <ChatDayCard day={item.day} isLatest={isLatest} onOpen={() => setFullChat(item.date || 'undated')} />
                 )}
               </React.Fragment>
             );
@@ -10065,7 +10140,168 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
         </div>
       )}
 
-      <p className="text-xs text-stone-400 mt-3">Chat is summarised by day, small talk dropped. Calls, dates and anything else you write up sit in the same timeline — your account is the only record of those.</p>
+      <p className="text-xs text-stone-400 mt-3">Each chat day is one line and what is worth remembering. The full notes and messages are under Full chat.</p>
+
+      {fullChat && (
+        <FullChatScreen
+          name={personName}
+          summary={summary}
+          days={chatDays}
+          openAt={fullChat}
+          onClose={() => setFullChat(null)}
+          onDelete={onDelete}
+          onMoveDay={onMoveDay}
+          onClear={() => { setFullChat(null); onClear(); }}
+        />
+      )}
+    </div>
+  );
+}
+
+// The person page shows each chat day as one sentence and what is worth
+// remembering; everything else is a tap away on the Full chat screen.
+function chatHeadline(day) {
+  if (day.headline) return day.headline;
+  const first = String((day.summaries && day.summaries[0]) || day.summary || '').trim();
+  return (first.match(/^[^.!?]*[.!?]/) || [first])[0].trim();
+}
+
+function chatHighlights(day) {
+  if (Array.isArray(day.highlights)) return day.highlights;
+  return condenseDayLocally(day).highlights;
+}
+
+function ChatDayCard({ day, isLatest, onOpen }) {
+  const headline = chatHeadline(day);
+  const highlights = chatHighlights(day);
+  return (
+    <button onClick={onOpen} data-chat-day={day.date}
+      className={`w-full text-left rounded-lg border p-3 hover:bg-stone-50 ${isLatest ? 'border-stone-900 bg-stone-50' : 'border-stone-200'}`}>
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <span className="text-xs font-semibold text-stone-700">
+          {day.date ? formatDayLabel(day.date) : 'Undated'}<span className="font-normal text-stone-400"> · messages</span>
+        </span>
+        {isLatest && (
+          <span className="text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5">Most recent</span>
+        )}
+      </div>
+      {headline && <p className="text-sm text-stone-800">{headline}</p>}
+      {highlights.length > 0 && (
+        <ul className="mt-1.5">
+          {highlights.map((h, n) => (
+            <li key={n} className="text-xs text-stone-600 flex gap-1.5"><span className="text-emerald-700 shrink-0">·</span><span>{h}</span></li>
+          ))}
+        </ul>
+      )}
+      {day.followUp && <p className="text-xs text-amber-800 mt-1.5">Next: {day.followUp}</p>}
+    </button>
+  );
+}
+
+// Everything the chat import kept, day by day, newest first: the full notes,
+// the message-by-message lines, and the tools to fix a day.
+function FullChatScreen({ name, summary, days, openAt, onClose, onDelete, onMoveDay, onClear }) {
+  const [openLines, setOpenLines] = useState({});
+  const [moving, setMoving] = useState(null);
+  const list = [...(days || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  useEffect(() => {
+    if (!openAt || openAt === 'top') return;
+    const el = document.querySelector('[data-full-day="' + openAt + '"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' });
+  }, [openAt]);
+  return (
+    <div className="fixed inset-0 bg-white z-50 overflow-y-auto" data-full-chat>
+      <div className="sticky top-0 bg-white border-b border-stone-200 px-4 py-3 flex items-center justify-between z-10">
+        <h3 className="font-serif text-lg">Chat with {name || 'her'}</h3>
+        <button onClick={onClose} className="text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-3 py-1 hover:bg-stone-100">Done</button>
+      </div>
+      <div className="max-w-2xl mx-auto p-4 space-y-3">
+        {summary && <p className="text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2">{summary}</p>}
+        {list.map(day => {
+          const key = day.date || 'undated';
+          const groups = [
+            ['She told you', day.sheShared || []],
+            ['You told her', day.iShared || []],
+            ['Agreed', day.agreed || []],
+            ['Notes', (day.facts || []).filter(f => !(day.sheShared || []).includes(f) && !(day.iShared || []).includes(f) && !(day.agreed || []).includes(f))],
+          ].filter(g => g[1].length);
+          return (
+            <div key={key} data-full-day={key} className="border border-stone-200 rounded-lg p-3" style={{ scrollMarginTop: '4.5rem' }}>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-xs font-semibold text-stone-700">{day.date ? formatDayLabel(day.date) : 'Undated'}</span>
+                {onMoveDay && day.date && !(moving && moving.from === day.date) && (
+                  <button onClick={() => setMoving({ from: day.date, to: shiftDate(day.date, -1) })}
+                    className="text-[11px] text-stone-500 underline hover:text-stone-900">Wrong day?</button>
+                )}
+              </div>
+              {moving && moving.from === day.date && (
+                <div className="mb-2 border border-stone-200 bg-white rounded-md p-2" data-move-day>
+                  <p className="text-xs text-stone-600 mb-1.5">Move everything from {formatDayLabel(day.date)} to:</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input type="date" value={moving.to} max={TODAY()} aria-label="Move to date"
+                      onChange={e => setMoving(m => ({ ...m, to: e.target.value }))}
+                      className="border border-stone-300 rounded-md px-2 py-1 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
+                    <button disabled={!moving.to || moving.to === moving.from}
+                      onClick={async () => { const m = moving; setMoving(null); await onMoveDay(m.from, m.to); }}
+                      className="text-xs bg-stone-900 text-white rounded px-2.5 py-1 disabled:opacity-50">Move</button>
+                    <button onClick={() => setMoving(null)} className="text-xs text-stone-500 px-1.5 py-1">Cancel</button>
+                  </div>
+                  <p className="text-[11px] text-stone-400 mt-1">If that day already has messages, the two are combined.</p>
+                </div>
+              )}
+              <p className="text-sm text-stone-800">{chatHeadline(day)}</p>
+              {chatHighlights(day).length > 0 && (
+                <ul className="mt-1">
+                  {chatHighlights(day).map((h, n) => (
+                    <li key={n} className="text-sm text-stone-700 flex gap-1.5"><span className="text-emerald-700 shrink-0">·</span><span>{h}</span></li>
+                  ))}
+                </ul>
+              )}
+              {day.followUp && <p className="text-xs text-amber-800 mt-1">Next: {day.followUp}</p>}
+              {groups.length > 0 && (
+                <details className="mt-2">
+                  <summary className="text-xs text-stone-500 cursor-pointer">All notes from this day</summary>
+                  <div className="mt-1.5 space-y-1.5">
+                    {groups.map(([label, items]) => (
+                      <div key={label}>
+                        <div className="text-[10px] uppercase tracking-wide text-stone-500">{label}</div>
+                        <ul className="mt-0.5">
+                          {items.map((f, n) => <li key={n} className="text-sm text-stone-700 flex gap-1.5"><span className="text-stone-300 shrink-0">·</span><span>{f}</span></li>)}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+              {(day.points || []).length > 0 && (
+                <>
+                  <button onClick={() => setOpenLines(o => ({ ...o, [key]: !o[key] }))}
+                    className="mt-2 text-xs text-stone-500 hover:text-stone-800">
+                    {openLines[key] ? 'Hide' : 'Show'} messages ({day.points.length} line{day.points.length === 1 ? '' : 's'})
+                  </button>
+                  {openLines[key] && (
+                    <div className="mt-2 space-y-1 border-t border-stone-200 pt-2">
+                      {day.points.map(p => (
+                        <div key={p.id} className="flex items-start gap-2 text-sm">
+                          <span className={`text-[10px] font-semibold uppercase tracking-wide shrink-0 w-7 pt-0.5 ${p.from === 'me' ? 'text-stone-400' : 'text-emerald-700'}`}>{p.from === 'me' ? 'Me' : 'She'}</span>
+                          <span className="text-stone-700 flex-1 min-w-0">{p.point}</span>
+                          {p.timeLabel && <span className="text-[10px] text-stone-300 pt-1 shrink-0">{p.timeLabel}</span>}
+                          <button onClick={() => onDelete(p.id)} aria-label="Delete line" className="p-0.5 text-stone-300 hover:text-red-700 shrink-0">
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
+        <button onClick={onClear} className="text-xs text-stone-600 border border-stone-300 rounded px-2 py-1 hover:bg-stone-100">
+          Clear chat &amp; reimport
+        </button>
+      </div>
     </div>
   );
 }
@@ -12337,7 +12573,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-02 16:34 GMT';
+const BUILD_STAMP = '2026-12-02 16:49 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -13157,6 +13393,21 @@ function lastActivity(person) {
 
 // The most recent thing to happen at all — a logged message, a date, a booked
 // date coming up, or an explicit contact note. Used to order the home list.
+// How long ago, for "Last contact …": "today", "yesterday", a weekday within
+// the week, then "3 Dec". Weekday and month names keep their capitals.
+function pastDayLabel(iso) {
+  if (!iso) return '';
+  const n = daysBetween(iso, TODAY());
+  if (n <= 0) return 'today';
+  if (n === 1) return 'yesterday';
+  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, {
+    weekday: 'long'
+  });
+  return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short'
+  });
+}
 function activityRank(person) {
   const dates = (person.dates || []).map(d => d.date).filter(Boolean);
   const candidates = [lastActivity(person), person.lastContact, ...dates].filter(Boolean);
@@ -13393,6 +13644,112 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "facts": array of short strings — the things worth remembering, written to him: what she revealed about her life, work, family, plans or opinions; anything you agreed, arranged or declined; questions left unanswered. Concrete only. Leave OUT greetings, weather, compliments and other small talk. Empty array if it was all small talk.
 }
 Work only from the lines given. Do not invent anything. Respond with the JSON object only.`;
+
+// ---------- Condensing chat days ----------
+// A long chat is read in sections, and a day that spans several sections came
+// back as several summaries and several fact lists, all kept. This pass looks at
+// each day as a whole — after everything is merged — and keeps one sentence and
+// at most three things genuinely worth remembering. Nothing underneath is
+// deleted: the full notes and lines stay for the Full chat screen.
+const CONDENSE_MAX_HIGHLIGHTS = 3;
+const CONDENSE_DAYS_PER_CALL = 12;
+const DAY_CONDENSE_PROMPT = `You are condensing his private record of chats with a woman he is dating. For EACH day below you get the notes already taken from that day's messages. Write to him in the second person — "you" and "she", never "he" or "the user".
+
+For each day return:
+- "summary": ONE sentence, at most 20 words, on what the day amounted to — the gist and the temperature, not a list of topics. Good: "She opened up about her dad's illness and asked to see you this weekend." Bad: "You talked about work, the weather, her dad, weekend plans and a film."
+- "remember": AT MOST 3 short items (under 12 words each), only things he would want in his head before his next message or date with her. Be ruthless — most days deserve 0 or 1. Keep:
+  · something personal she disclosed (family, health, a worry, a hope, her past) — the kind of thing that is good to ask about later;
+  · names of the people in her life, and dates that matter to her (an interview Thursday, her sister's wedding);
+  · a plan, a commitment, or an invitation made, accepted or turned down — and anything left hanging;
+  · a preference that should shape a date (doesn't drink, vegetarian, hates crowds, loves sea swims);
+  · a boundary she set, or a clear change in her interest — she started initiating, went quiet, cooled, warmed up.
+  Leave out: small talk, compliments, flirting, logistics already settled, things YOU said unless they are a promise you made, and ANYTHING already listed under "Already remembered" — even reworded.
+- "followUp": string or null — one thing worth asking or doing next because of this day ("Ask how the interview went on Thursday"). Null unless there is something real.
+
+Respond with ONLY a JSON object, no other text:
+{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null}]}
+Return every date you were given, in the same order. Work only from the notes given. Do not invent anything.`;
+function dayNotesForCondense(day) {
+  const lines = [];
+  (day.summaries || (day.summary ? [day.summary] : [])).forEach(t => lines.push('summary: ' + t));
+  (day.sheShared || []).forEach(t => lines.push('she shared: ' + t));
+  (day.iShared || []).forEach(t => lines.push('you shared: ' + t));
+  (day.agreed || []).forEach(t => lines.push('agreed: ' + t));
+  (day.facts || []).forEach(t => lines.push('note: ' + t));
+  (day.points || []).slice(0, 30).forEach(p => lines.push((p.from === 'me' ? 'you: ' : 'she: ') + p.point));
+  return lines;
+}
+
+// Without the model (offline, or the call failed): the first summary sentence
+// and the first few notes, so the screen is still short. Marked so a later
+// "Tidy up" can do it properly.
+function condenseDayLocally(day) {
+  const first = String(day.summaries && day.summaries[0] || day.summary || '').trim();
+  const sentence = (first.match(/^[^.!?]*[.!?]/) || [first])[0].trim();
+  const pool = [...(day.agreed || []), ...(day.sheShared || []), ...(day.facts || [])];
+  const highlights = [];
+  pool.forEach(t => {
+    if (highlights.length < CONDENSE_MAX_HIGHLIGHTS && !highlights.some(h => normaliseMsg(h) === normaliseMsg(t))) highlights.push(t);
+  });
+  return {
+    ...day,
+    headline: sentence,
+    highlights,
+    followUp: day.followUp || '',
+    condensed: 'local'
+  };
+}
+function dayNeedsCondense(day) {
+  if (!day || day.condensed === 'model') return false;
+  return !!((day.points || []).length || (day.facts || []).length || (day.sheShared || []).length || (day.summaries || []).length > 0 || day.summary);
+}
+
+// Condense the given dates of a person's days. Highlights already kept on
+// earlier days are passed along, so the same fact is not "remembered" twice.
+async function condenseDays(days, dates, personName, onProgress) {
+  const all = [...(days || [])].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const want = new Set(dates);
+  const todo = all.filter(d => want.has(d.date));
+  const byDate = new Map(all.map(d => [d.date, d]));
+  for (let i = 0; i < todo.length; i += CONDENSE_DAYS_PER_CALL) {
+    const chunk = todo.slice(i, i + CONDENSE_DAYS_PER_CALL);
+    if (onProgress) onProgress('Condensing ' + (i + chunk.length) + ' of ' + todo.length + ' days…');
+    const known = [];
+    all.forEach(d => {
+      if (d.date >= chunk[0].date) return;
+      (byDate.get(d.date).highlights || []).forEach(h => known.push(h));
+    });
+    const text = 'Conversation with ' + (personName || 'her') + '.\n\n' + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '') + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n') + '\n\n' + DAY_CONDENSE_PROMPT;
+    const res = await callVision([{
+      type: 'text',
+      text
+    }], 2500);
+    const got = new Map((Array.isArray(res && res.days) ? res.days : []).filter(x => x && x.date).map(x => [x.date, x]));
+    chunk.forEach(d => {
+      const r = got.get(d.date);
+      if (!r) {
+        byDate.set(d.date, condenseDayLocally(byDate.get(d.date)));
+        return;
+      }
+      const seen = new Set(known.map(normaliseMsg));
+      const highlights = (Array.isArray(r.remember) ? r.remember : []).map(x => String(x || '').trim()).filter(Boolean).filter(x => {
+        const k = normaliseMsg(x);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      }).slice(0, CONDENSE_MAX_HIGHLIGHTS);
+      const headline = String(r.summary || '').trim() || condenseDayLocally(d).headline;
+      byDate.set(d.date, {
+        ...byDate.get(d.date),
+        headline,
+        highlights,
+        followUp: String(r.followUp || '').trim(),
+        condensed: 'model'
+      });
+    });
+  }
+  return all.map(d => byDate.get(d.date));
+}
 async function summariseDay(day, personName) {
   const lines = (day.points || []).map(p => (p.from === 'me' ? 'Me: ' : 'She: ') + p.point).join('\n');
   if (!lines.trim()) return null;
@@ -16483,6 +16840,7 @@ function moveConversationDay(days, fromDate, toDate) {
     points: union(tgt.points, moved.points, pointKey)
   };
   merged.summary = merged.summaries.join(' ');
+  merged.condensed = false; // two days' notes now share one day: tidy again
   return rest.map(d => d === tgt ? merged : d).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 }
 
@@ -17311,7 +17669,9 @@ function buildCoachContext(person, brief) {
     if (shown.length < chron.length) lines.push('  (' + (chron.length - shown.length) + ' earlier entries omitted)');
     shown.forEach(item => {
       if (item.kind === 'chat') {
-        lines.push('  ' + (item.date || 'undated') + ' MESSAGES — ' + (item.day.summary || 'no summary'));
+        lines.push('  ' + (item.date || 'undated') + ' MESSAGES — ' + (item.day.headline || item.day.summary || 'no summary'));
+        (item.day.highlights || []).forEach(h => lines.push('      worth remembering: ' + h));
+        if (item.day.followUp) lines.push('      follow up: ' + item.day.followUp);
         if (!brief) {
           (item.day.sheShared || []).forEach(f => lines.push('      she told you: ' + f));
           (item.day.iShared || []).forEach(f => lines.push('      you told her: ' + f));
@@ -18176,12 +18536,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.7.1';
+const APP_VERSION = '3.8.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '3.8.0',
+  date: '2026-12-02',
+  changes: [['changed', 'Each chat day is now one sentence and at most three things worth remembering, plus a follow-up when there is one. A long chat used to leave a separate summary and note list for every section it was read in, all stacked up'], ['changed', '"Worth remembering" is now picky: things you would want in your head before the next message or date — what she disclosed, people and dates in her life, plans and promises, preferences that shape a date, a boundary or a shift in interest. Nothing already remembered from an earlier day is repeated'], ['added', 'Full chat screen: every day newest first, with all the original notes, the message lines, deleting a line and "Wrong day?". Nothing was removed, only moved off the main page'], ['changed', 'The person page shows the latest five timeline entries, with "Show earlier" for the rest'], ['added', 'Tidy up: older long chat days can be condensed in one tap'], ['fixed', 'The home list said "Active saturday" for someone whose date is on Saturday: a booked date counted as activity. It now shows the last real contact, and nothing for a match with no contact yet']]
+}, {
   version: '3.7.1',
   date: '2026-12-02',
   changes: [['fixed', 'Chats were filed on the wrong day when the screenshot was taken on an earlier day than the import: the chat reader turned "Today" and "Yesterday" into dates using the day of the import, and that guess overrode the date you confirmed. The app now dates every "Today", "Yesterday" and weekday divider itself, from the day the screenshot was taken, and only keeps a date from the reader when it is printed in the chat'], ['fixed', 'Plans mentioned in a chat ("tomorrow", "Saturday") are worked out from the day they were said, not from the day of the import'], ['fixed', 'For a chat that creates a new person, the match date now follows your answer to the date question'], ['added', '"Wrong day?" on each day of the chat timeline moves everything logged that day to the right date, combining with anything already there without doubling up. Last contact follows']]
@@ -19309,6 +19673,26 @@ function RelationshipTracker() {
     setCoachBusy(false);
   }
 
+  // Condense every day not yet done by the model: older long write-ups, days
+  // shortened locally, and days combined by a move.
+  async function tidyChatDays() {
+    if (!selected) return;
+    const dates = (selected.conversationDays || []).filter(dayNeedsCondense).map(d => d.date);
+    if (!dates.length) return;
+    try {
+      const days = await condenseDays(selected.conversationDays, dates, selected.name, setNotice);
+      await persist(peopleRef.current.map(p => p.id === selected.id ? {
+        ...p,
+        conversationDays: days,
+        conversationLog: flattenDays(days)
+      } : p));
+      setNotice(dates.length + ' day' + (dates.length === 1 ? '' : 's') + ' tidied.');
+    } catch (e) {
+      setNotice('');
+      setError(friendlyExtractError(e) || 'Could not tidy the chat right now.');
+    }
+  }
+
   // Backfill written summaries for days that only have raw lines.
   async function rebuildDaySummaries() {
     if (!selected) return;
@@ -19670,12 +20054,13 @@ function RelationshipTracker() {
     const markers = reanchorMarkers(payload.dateMarkers, confirmedDate);
     const incoming = datedSessions(payload.sessions, confirmedDate, markers);
     const knownKeys = existingPointKeys(target.conversationLog);
+    const merged0 = mergeSessions(target.conversationDays, incoming, knownKeys);
+    let days = merged0.days;
     const {
-      days,
       addedFacts,
       addedPoints,
       dropped
-    } = mergeSessions(target.conversationDays, incoming, knownKeys);
+    } = merged0;
     if (!addedPoints && !addedFacts) {
       const why = dropped ? 'Everything in that screenshot was already logged for ' + target.name + ' — nothing new added.' : !payload.sessions.length ? 'No conversation could be read from that image. If the text is very small, try splitting the screenshot into two or three shorter ones.' : 'The image was read but nothing worth logging came out of it — it may be all small talk.';
       setError(why + (payload.coverage && payload.coverage.total ? ' (' + payload.coverage.read + ' of ' + payload.coverage.total + ' panels read.)' : '') + (payload.imageWarnings && payload.imageWarnings.length ? ' ' + payload.imageWarnings.join(' ') : '') + (payload.coverage && payload.coverage.missing && payload.coverage.missing.length ? ' Panels ' + payload.coverage.missing.join(', ') + ' failed after three attempts each.' : ''));
@@ -19683,6 +20068,21 @@ function RelationshipTracker() {
         added: 0,
         dropped
       };
+    }
+
+    // One pass over each day the chat touched: a single sentence and at most
+    // three things worth remembering, instead of every section's notes stacked up.
+    const touched = Array.from(new Set(incoming.map(x => x.date).filter(Boolean)));
+    let condensedNote = '';
+    try {
+      setChatProgress('Condensing the chat…');
+      days = await condenseDays(days, touched, target.name, setChatProgress);
+    } catch (e) {
+      if (e.code === 'NO_CREDIT' || e.code === 'NO_API_KEY' || e.code === 'BAD_API_KEY') condensedNote = ' ' + (friendlyExtractError(e) || '');
+      days = days.map(d => touched.includes(d.date) ? condenseDayLocally(d) : d);
+      condensedNote = condensedNote || ' Shortened locally — use Tidy up later for a better summary.';
+    } finally {
+      setChatProgress('');
     }
     const timeline = flattenDays(days);
     const newPhone = !target.phone && payload.phoneNumbers.length > 0 ? payload.phoneNumbers[0] : target.phone;
@@ -19711,7 +20111,7 @@ function RelationshipTracker() {
     setError('');
     const matchNote = !target.dateMet && !payload.matchedDate && inferredMatch ? ' Match date set to ' + inferredMatch + ' from the first message — edit if wrong.' : '';
     const range = sessionDateRange(incoming);
-    setNotice((range ? 'Chat covers ' + formatDateRange(range) + '. ' : '') + addedPoints + ' line' + (addedPoints === 1 ? '' : 's') + ' and ' + addedFacts + ' fact' + (addedFacts === 1 ? '' : 's') + ' added to ' + target.name + (dropped ? ', ' + dropped + ' duplicate' + (dropped === 1 ? '' : 's') + ' skipped' : '') + '.' + (payload.lowConfidence ? ' Speaker attribution was unclear — check it.' : '') + (payload.coverage && payload.coverage.total ? ' Read ' + payload.coverage.read + ' of ' + payload.coverage.total + ' panels.' : '') + (payload.imageWarnings && payload.imageWarnings.length ? ' ' + payload.imageWarnings[0] : '') + (payload.coverage && payload.coverage.missing && payload.coverage.missing.length ? ' Panels ' + payload.coverage.missing.join(', ') + ' could not be read after retrying — reimport that part of the chat.' : '') + matchNote);
+    setNotice((range ? 'Chat covers ' + formatDateRange(range) + '. ' : '') + addedPoints + ' line' + (addedPoints === 1 ? '' : 's') + ' and ' + addedFacts + ' fact' + (addedFacts === 1 ? '' : 's') + ' added to ' + target.name + (dropped ? ', ' + dropped + ' duplicate' + (dropped === 1 ? '' : 's') + ' skipped' : '') + '.' + (payload.lowConfidence ? ' Speaker attribution was unclear — check it.' : '') + (payload.coverage && payload.coverage.total ? ' Read ' + payload.coverage.read + ' of ' + payload.coverage.total + ' panels.' : '') + (payload.imageWarnings && payload.imageWarnings.length ? ' ' + payload.imageWarnings[0] : '') + (payload.coverage && payload.coverage.missing && payload.coverage.missing.length ? ' Panels ' + payload.coverage.missing.join(', ') + ' could not be read after retrying — reimport that part of the chat.' : '') + matchNote + condensedNote);
     return {
       added: addedPoints,
       dropped
@@ -20370,8 +20770,9 @@ function RelationshipTracker() {
         acc[d.date] = d.read;
         return acc;
       }, {}),
-      needsSummary: daysNeedingSummary(selected).length,
-      onSummarise: rebuildDaySummaries
+      needsSummary: (selected.conversationDays || []).filter(dayNeedsCondense).length,
+      onSummarise: tidyChatDays,
+      personName: selected.name
     })), contactNote && /*#__PURE__*/React.createElement(ContactNoteModal, {
       people: people,
       initial: contactNote,
@@ -20643,9 +21044,13 @@ function RelationshipTracker() {
       className: "mt-1 flex items-center gap-3 text-sm"
     }, /*#__PURE__*/React.createElement("span", {
       className: "text-stone-500"
-    }, completedCount ? completedCount + (completedCount === 1 ? ' date' : ' dates') : 'No dates yet'), activityRank(p) && /*#__PURE__*/React.createElement("span", {
+    }, completedCount ? completedCount + (completedCount === 1 ? ' date' : ' dates') : 'No dates yet'), (p.conversationDays || []).length + (p.contactLog || []).length + (p.dates || []).filter(d => d.status === 'Completed').length > 0 && lastActivity(p) &&
+    /*#__PURE__*/
+    // Last real contact — never a date that hasn't happened yet, and
+    // not just the match date. The list's ORDER still counts booked dates.
+    React.createElement("span", {
       className: "text-stone-400"
-    }, "Active ", friendlyDay(activityRank(p)).toLowerCase()), avg !== null && /*#__PURE__*/React.createElement("span", {
+    }, "Last contact ", pastDayLabel(lastActivity(p))), avg !== null && /*#__PURE__*/React.createElement("span", {
       className: "flex items-center gap-1 font-semibold text-amber-600"
     }, /*#__PURE__*/React.createElement(Star, {
       className: "w-3.5 h-3.5 fill-amber-500 text-amber-500"
@@ -22759,6 +23164,9 @@ function readPercent(progress) {
   if (/Preparing|Slicing/i.test(t)) return 5;
   return 8;
 }
+
+// How many timeline entries the person page shows before "Show earlier".
+const TIMELINE_RECENT = 5;
 function ConversationSection({
   chronology,
   summary,
@@ -22772,13 +23180,16 @@ function ConversationSection({
   needsSummary,
   onSummarise,
   dateNotes,
-  onMoveDay
+  onMoveDay,
+  personName
 }) {
-  const items = chronology || [];
+  const allItems = chronology || [];
   const [busy, setBusy] = useState(false);
-  const [moving, setMoving] = useState(null); // { from, to } while a day is being re-dated
+  const [showAll, setShowAll] = useState(false);
+  const [fullChat, setFullChat] = useState(null); // null, or the date to open the Full chat screen at
+  const hidden = showAll ? 0 : Math.max(0, allItems.length - TIMELINE_RECENT);
+  const items = allItems.slice(hidden);
   const [err, setErr] = useState('');
-  const [openDetail, setOpenDetail] = useState({});
   const inputRef = React.useRef(null);
   async function takeFiles(files) {
     if (!files || !files.length) return;
@@ -22800,8 +23211,9 @@ function ConversationSection({
   // Paste only while nothing else is being typed into, so it does not hijack
   // pasting text into a note.
   const intake = useImageIntake(takeFiles, !busy);
-  const hasChat = items.some(x => x.kind === 'chat');
+  const hasChat = allItems.some(x => x.kind === 'chat');
   const lastIndex = items.length - 1;
+  const chatDays = allItems.filter(x => x.kind === 'chat').map(x => x.day);
   return /*#__PURE__*/React.createElement("div", {
     ...intake.handlers,
     className: `bg-white border rounded-lg p-4 mb-4 ${intake.dragging ? 'border-stone-900 bg-stone-50' : 'border-stone-200'}`
@@ -22849,22 +23261,26 @@ function ConversationSection({
   }, "Long chats are read in sections. This can take a minute — leave the page open.")), hasChat && /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-2 mb-3"
   }, /*#__PURE__*/React.createElement("button", {
-    onClick: onClear,
-    className: "text-xs text-stone-600 border border-stone-300 rounded px-2 py-1 hover:bg-stone-100"
-  }, "Clear chat & reimport")), needsSummary > 0 && /*#__PURE__*/React.createElement("div", {
-    className: "mb-3 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 flex items-center justify-between gap-3"
+    onClick: () => setFullChat('top'),
+    className: "text-xs font-medium text-stone-800 border border-stone-300 rounded px-2 py-1 hover:bg-stone-100"
+  }, "Full chat (", chatDays.length, " day", chatDays.length === 1 ? '' : 's', ")")), needsSummary > 0 && /*#__PURE__*/React.createElement("div", {
+    className: "mb-3 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 flex items-center justify-between gap-3",
+    "data-tidy": true
   }, /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-amber-900"
-  }, needsSummary, " day", needsSummary === 1 ? '' : 's', " logged before summaries existed — only raw lines."), /*#__PURE__*/React.createElement("button", {
+  }, needsSummary, " chat day", needsSummary === 1 ? ' has a' : 's have', " long write-up", needsSummary === 1 ? '' : 's', "."), /*#__PURE__*/React.createElement("button", {
     onClick: onSummarise,
     className: "shrink-0 text-sm font-medium text-amber-900 underline"
-  }, "Summarise")), summary && /*#__PURE__*/React.createElement("p", {
+  }, "Tidy up")), summary && /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2 mb-3"
-  }, summary), items.length === 0 ? /*#__PURE__*/React.createElement("p", {
+  }, summary), allItems.length === 0 ? /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-stone-500"
   }, "Nothing logged yet.") : /*#__PURE__*/React.createElement("div", {
     className: "space-y-2"
-  }, items.map((item, i) => {
+  }, hidden > 0 && /*#__PURE__*/React.createElement("button", {
+    onClick: () => setShowAll(true),
+    className: "w-full text-xs text-stone-500 border border-dashed border-stone-300 rounded-md py-1.5 hover:bg-stone-50"
+  }, "Show ", hidden, " earlier entr", hidden === 1 ? 'y' : 'ies'), items.map((item, i) => {
     const prev = i > 0 ? items[i - 1] : null;
     const gap = prev && prev.date && item.date ? daysBetween(prev.date, item.date) : 0;
     const isLatest = i === lastIndex;
@@ -22888,30 +23304,134 @@ function ConversationSection({
       isLatest: isLatest,
       onEdit: () => onEditDate(item.entry),
       coachNote: (dateNotes || {})[item.entry.date] || ''
-    }) : /*#__PURE__*/React.createElement("div", {
-      className: `rounded-lg border p-3 ${isLatest ? 'border-stone-900 bg-stone-50' : 'border-stone-200'}`
+    }) : /*#__PURE__*/React.createElement(ChatDayCard, {
+      day: item.day,
+      isLatest: isLatest,
+      onOpen: () => setFullChat(item.date || 'undated')
+    }));
+  })), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-400 mt-3"
+  }, "Each chat day is one line and what is worth remembering. The full notes and messages are under Full chat."), fullChat && /*#__PURE__*/React.createElement(FullChatScreen, {
+    name: personName,
+    summary: summary,
+    days: chatDays,
+    openAt: fullChat,
+    onClose: () => setFullChat(null),
+    onDelete: onDelete,
+    onMoveDay: onMoveDay,
+    onClear: () => {
+      setFullChat(null);
+      onClear();
+    }
+  }));
+}
+
+// The person page shows each chat day as one sentence and what is worth
+// remembering; everything else is a tap away on the Full chat screen.
+function chatHeadline(day) {
+  if (day.headline) return day.headline;
+  const first = String(day.summaries && day.summaries[0] || day.summary || '').trim();
+  return (first.match(/^[^.!?]*[.!?]/) || [first])[0].trim();
+}
+function chatHighlights(day) {
+  if (Array.isArray(day.highlights)) return day.highlights;
+  return condenseDayLocally(day).highlights;
+}
+function ChatDayCard({
+  day,
+  isLatest,
+  onOpen
+}) {
+  const headline = chatHeadline(day);
+  const highlights = chatHighlights(day);
+  return /*#__PURE__*/React.createElement("button", {
+    onClick: onOpen,
+    "data-chat-day": day.date,
+    className: `w-full text-left rounded-lg border p-3 hover:bg-stone-50 ${isLatest ? 'border-stone-900 bg-stone-50' : 'border-stone-200'}`
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2 mb-1"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-semibold text-stone-700"
+  }, day.date ? formatDayLabel(day.date) : 'Undated', /*#__PURE__*/React.createElement("span", {
+    className: "font-normal text-stone-400"
+  }, " · messages")), isLatest && /*#__PURE__*/React.createElement("span", {
+    className: "text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5"
+  }, "Most recent")), headline && /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-stone-800"
+  }, headline), highlights.length > 0 && /*#__PURE__*/React.createElement("ul", {
+    className: "mt-1.5"
+  }, highlights.map((h, n) => /*#__PURE__*/React.createElement("li", {
+    key: n,
+    className: "text-xs text-stone-600 flex gap-1.5"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-emerald-700 shrink-0"
+  }, "·"), /*#__PURE__*/React.createElement("span", null, h)))), day.followUp && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-amber-800 mt-1.5"
+  }, "Next: ", day.followUp));
+}
+
+// Everything the chat import kept, day by day, newest first: the full notes,
+// the message-by-message lines, and the tools to fix a day.
+function FullChatScreen({
+  name,
+  summary,
+  days,
+  openAt,
+  onClose,
+  onDelete,
+  onMoveDay,
+  onClear
+}) {
+  const [openLines, setOpenLines] = useState({});
+  const [moving, setMoving] = useState(null);
+  const list = [...(days || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  useEffect(() => {
+    if (!openAt || openAt === 'top') return;
+    const el = document.querySelector('[data-full-day="' + openAt + '"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({
+      block: 'start'
+    });
+  }, [openAt]);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "fixed inset-0 bg-white z-50 overflow-y-auto",
+    "data-full-chat": true
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "sticky top-0 bg-white border-b border-stone-200 px-4 py-3 flex items-center justify-between z-10"
+  }, /*#__PURE__*/React.createElement("h3", {
+    className: "font-serif text-lg"
+  }, "Chat with ", name || 'her'), /*#__PURE__*/React.createElement("button", {
+    onClick: onClose,
+    className: "text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-3 py-1 hover:bg-stone-100"
+  }, "Done")), /*#__PURE__*/React.createElement("div", {
+    className: "max-w-2xl mx-auto p-4 space-y-3"
+  }, summary && /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2"
+  }, summary), list.map(day => {
+    const key = day.date || 'undated';
+    const groups = [['She told you', day.sheShared || []], ['You told her', day.iShared || []], ['Agreed', day.agreed || []], ['Notes', (day.facts || []).filter(f => !(day.sheShared || []).includes(f) && !(day.iShared || []).includes(f) && !(day.agreed || []).includes(f))]].filter(g => g[1].length);
+    return /*#__PURE__*/React.createElement("div", {
+      key: key,
+      "data-full-day": key,
+      className: "border border-stone-200 rounded-lg p-3",
+      style: {
+        scrollMarginTop: '4.5rem'
+      }
     }, /*#__PURE__*/React.createElement("div", {
       className: "flex items-center justify-between gap-2 mb-1"
     }, /*#__PURE__*/React.createElement("span", {
       className: "text-xs font-semibold text-stone-700"
-    }, item.date ? formatDayLabel(item.date) : 'Undated', /*#__PURE__*/React.createElement("span", {
-      className: "font-normal text-stone-400"
-    }, " · messages")), /*#__PURE__*/React.createElement("div", {
-      className: "flex items-center gap-1.5"
-    }, isLatest && /*#__PURE__*/React.createElement("span", {
-      className: "text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5"
-    }, "Most recent"), onMoveDay && item.date && !(moving && moving.from === item.date) && /*#__PURE__*/React.createElement("button", {
+    }, day.date ? formatDayLabel(day.date) : 'Undated'), onMoveDay && day.date && !(moving && moving.from === day.date) && /*#__PURE__*/React.createElement("button", {
       onClick: () => setMoving({
-        from: item.date,
-        to: shiftDate(item.date, -1)
+        from: day.date,
+        to: shiftDate(day.date, -1)
       }),
       className: "text-[11px] text-stone-500 underline hover:text-stone-900"
-    }, "Wrong day?"))), moving && moving.from === item.date && /*#__PURE__*/React.createElement("div", {
+    }, "Wrong day?")), moving && moving.from === day.date && /*#__PURE__*/React.createElement("div", {
       className: "mb-2 border border-stone-200 bg-white rounded-md p-2",
       "data-move-day": true
     }, /*#__PURE__*/React.createElement("p", {
       className: "text-xs text-stone-600 mb-1.5"
-    }, "Move everything from ", formatDayLabel(item.date), " to:"), /*#__PURE__*/React.createElement("div", {
+    }, "Move everything from ", formatDayLabel(day.date), " to:"), /*#__PURE__*/React.createElement("div", {
       className: "flex flex-wrap items-center gap-1.5"
     }, /*#__PURE__*/React.createElement("input", {
       type: "date",
@@ -22936,35 +23456,43 @@ function ConversationSection({
       className: "text-xs text-stone-500 px-1.5 py-1"
     }, "Cancel")), /*#__PURE__*/React.createElement("p", {
       className: "text-[11px] text-stone-400 mt-1"
-    }, "If that day already has messages, the two are combined.")), item.day.summary && /*#__PURE__*/React.createElement("p", {
+    }, "If that day already has messages, the two are combined.")), /*#__PURE__*/React.createElement("p", {
       className: "text-sm text-stone-800"
-    }, item.day.summary), (() => {
-      const legacy = (item.day.facts || []).filter(f => !(item.day.sheShared || []).includes(f) && !(item.day.iShared || []).includes(f) && !(item.day.agreed || []).includes(f));
-      const groups = [['She told you', item.day.sheShared || [], 'text-emerald-700'], ['You told her', item.day.iShared || [], 'text-stone-500'], ['Agreed', item.day.agreed || [], 'text-stone-700'], ['Worth remembering', legacy, 'text-stone-500']].filter(g => g[1].length);
-      if (!groups.length) return null;
-      return /*#__PURE__*/React.createElement("div", {
-        className: "mt-2 space-y-1.5"
-      }, groups.map(([label, items, colour]) => /*#__PURE__*/React.createElement("div", {
-        key: label
-      }, /*#__PURE__*/React.createElement("div", {
-        className: `text-[10px] uppercase tracking-wide ${colour}`
-      }, label), /*#__PURE__*/React.createElement("ul", {
-        className: "mt-0.5"
-      }, items.map((f, n) => /*#__PURE__*/React.createElement("li", {
-        key: n,
-        className: "text-sm text-stone-800 flex gap-1.5"
-      }, /*#__PURE__*/React.createElement("span", {
-        className: "text-stone-300 shrink-0"
-      }, "·"), /*#__PURE__*/React.createElement("span", null, f)))))));
-    })(), (item.day.points || []).length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
-      onClick: () => setOpenDetail(o => ({
+    }, chatHeadline(day)), chatHighlights(day).length > 0 && /*#__PURE__*/React.createElement("ul", {
+      className: "mt-1"
+    }, chatHighlights(day).map((h, n) => /*#__PURE__*/React.createElement("li", {
+      key: n,
+      className: "text-sm text-stone-700 flex gap-1.5"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "text-emerald-700 shrink-0"
+    }, "·"), /*#__PURE__*/React.createElement("span", null, h)))), day.followUp && /*#__PURE__*/React.createElement("p", {
+      className: "text-xs text-amber-800 mt-1"
+    }, "Next: ", day.followUp), groups.length > 0 && /*#__PURE__*/React.createElement("details", {
+      className: "mt-2"
+    }, /*#__PURE__*/React.createElement("summary", {
+      className: "text-xs text-stone-500 cursor-pointer"
+    }, "All notes from this day"), /*#__PURE__*/React.createElement("div", {
+      className: "mt-1.5 space-y-1.5"
+    }, groups.map(([label, items]) => /*#__PURE__*/React.createElement("div", {
+      key: label
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "text-[10px] uppercase tracking-wide text-stone-500"
+    }, label), /*#__PURE__*/React.createElement("ul", {
+      className: "mt-0.5"
+    }, items.map((f, n) => /*#__PURE__*/React.createElement("li", {
+      key: n,
+      className: "text-sm text-stone-700 flex gap-1.5"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "text-stone-300 shrink-0"
+    }, "·"), /*#__PURE__*/React.createElement("span", null, f)))))))), (day.points || []).length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
+      onClick: () => setOpenLines(o => ({
         ...o,
         [key]: !o[key]
       })),
       className: "mt-2 text-xs text-stone-500 hover:text-stone-800"
-    }, openDetail[key] ? 'Hide' : 'Show', " detail (", item.day.points.length, " line", item.day.points.length === 1 ? '' : 's', ")"), openDetail[key] && /*#__PURE__*/React.createElement("div", {
+    }, openLines[key] ? 'Hide' : 'Show', " messages (", day.points.length, " line", day.points.length === 1 ? '' : 's', ")"), openLines[key] && /*#__PURE__*/React.createElement("div", {
       className: "mt-2 space-y-1 border-t border-stone-200 pt-2"
-    }, item.day.points.map(p => /*#__PURE__*/React.createElement("div", {
+    }, day.points.map(p => /*#__PURE__*/React.createElement("div", {
       key: p.id,
       className: "flex items-start gap-2 text-sm"
     }, /*#__PURE__*/React.createElement("span", {
@@ -22975,13 +23503,15 @@ function ConversationSection({
       className: "text-[10px] text-stone-300 pt-1 shrink-0"
     }, p.timeLabel), /*#__PURE__*/React.createElement("button", {
       onClick: () => onDelete(p.id),
+      "aria-label": "Delete line",
       className: "p-0.5 text-stone-300 hover:text-red-700 shrink-0"
     }, /*#__PURE__*/React.createElement(Trash2, {
       className: "w-3 h-3"
-    }))))))));
-  })), /*#__PURE__*/React.createElement("p", {
-    className: "text-xs text-stone-400 mt-3"
-  }, "Chat is summarised by day, small talk dropped. Calls, dates and anything else you write up sit in the same timeline — your account is the only record of those."));
+    })))))));
+  }), /*#__PURE__*/React.createElement("button", {
+    onClick: onClear,
+    className: "text-xs text-stone-600 border border-stone-300 rounded px-2 py-1 hover:bg-stone-100"
+  }, "Clear chat & reimport")));
 }
 function ContactTimelineCard({
   entry,
