@@ -43,6 +43,7 @@ seeded structured textures — never flat fills or per-pixel noise).
 | `tests/slicing.test.js` | Profile slicing finds the gaps at any capture width |
 | `tests/profile-import.test.js` | Whole profile import against a mocked Anthropic API: crops, face check, origin, duplicates, failure paths, the attraction ratings gate and the first read |
 | `tests/first-impressions.test.js` | Attraction ratings required on every new entry, starting interest, what you want in Settings (synced, newest wins) with per-person override, out-of-date on change, first read after a chat import |
+| `tests/period.test.js` | Start and end worked out from exact dates and following the record; typed end dates stand; old guessed months cleared |
 
 Every important assertion has been checked by breaking the code it guards and
 confirming the test fails.

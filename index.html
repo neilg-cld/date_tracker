@@ -1473,6 +1473,15 @@ function backfillPerson(p) {
   // overwrite something he entered before this existed.
   if (out.relStartSource === undefined) out.relStartSource = out.relStart ? 'manual' : '';
   if (out.relEndSource === undefined) out.relEndSource = out.relEnd ? 'manual' : '';
+  // Months the coaches guessed are no longer kept: start and end now come from
+  // exact dates. An end date older versions set to the 1st of the guessed month
+  // is handed back to the app to follow the record.
+  if (out.relStartSource === 'read') { out.relStart = ''; out.relStartSource = ''; }
+  if (out.relEndSource === 'read') {
+    if (out.endDate && out.relEnd && out.endDate === ym(out.relEnd) + '-01' && !out.endDateSource) out.endDateSource = 'auto';
+    out.relEnd = ''; out.relEndSource = '';
+  }
+  if (out.endDateSource === undefined) out.endDateSource = out.endDate ? 'manual' : '';
   return out;
 }
 
@@ -2187,40 +2196,61 @@ function formatSpan(months) {
   return rem ? yPart + ' ' + rem + (rem === 1 ? ' month' : ' months') : yPart;
 }
 
-// Start of the relationship: whatever he recorded, else the match, else the
-// first thing on the timeline.
-function relStartYm(person) {
-  if (person.relStart) return ym(person.relStart);
-  if (person.dateMet) return ym(person.dateMet);
-  const first = [...(person.conversationDays || []).map(d => d.date),
-    ...(person.dates || []).map(d => d.date)].filter(Boolean).sort()[0];
-  return ym(first);
-}
+// Start and end come from exact dates the app already holds — the day you
+// matched or met (asked when she is added), every chat day and date, and the
+// day it ended — so they move by themselves as the record grows. A month typed
+// into older versions is kept only as evidence, never in place of a real date.
 
-function relEndYm(person) {
-  if (person.relEnd) return ym(person.relEnd);
-  if (person.endDate) return ym(person.endDate);
-  if (person.stage === 'Ended') return ym(activityRank(person));
-  return '';
-}
-
-// Months are too coarse early on: "0 months" or "1 month" says nothing when you
-// are three weeks in. Days come from the real start date, not the month.
+// The earliest real evidence: the match/met date, the first chat day, the first
+// date. A chat older than the match date moves the start back.
 function relStartDate(person) {
-  if (person.dateMet) return person.dateMet;
-  const first = [...(person.conversationDays || []).map(d => d.date),
-    ...(person.dates || []).map(d => d.date)].filter(Boolean).sort()[0];
-  if (first) return first;
-  if (person.relStart) return person.relStart + '-01';
-  return '';
+  const evidence = [person.dateMet,
+    ...(person.conversationDays || []).map(d => d.date),
+    ...(person.dates || []).map(d => d.date),
+    ...(person.contactLog || []).map(c => c.date),
+    person.relStart && person.relStartSource === 'manual' ? ym(person.relStart) + '-01' : '',
+  ].filter(x => /^\d{4}-\d{2}-\d{2}$/.test(String(x || ''))).sort();
+  return evidence[0] || '';
 }
+
+function isClosedRecord(person) {
+  if (person.stage === 'Friend-zoned') return false;
+  return person.stage === 'Ended' || (!!person.relEnd && person.relEndSource === 'manual');
+}
+
+// The last thing that actually happened, never a date still in the future.
+function lastRealActivity(person) {
+  const today = TODAY();
+  const past = [person.lastContact,
+    ...(person.conversationDays || []).map(d => d.date),
+    ...(person.conversationLog || []).map(c => c.date),
+    ...(person.dates || []).filter(d => d && d.status !== 'Upcoming' && d.status !== 'Proposed').map(d => d.date),
+    ...(person.contactLog || []).map(c => c.date),
+  ].filter(Boolean).filter(d => d <= today).sort();
+  return past[past.length - 1] || '';
+}
+
+// Only once it is over. An end date he typed stands. One set by the app (from
+// "it's over", or a read) follows the record: anything logged later moves it on.
+function relEndDate(person) {
+  if (!isClosedRecord(person)) return '';
+  const last = lastRealActivity(person);
+  if (person.endDate) {
+    if (person.endDateSource === 'manual') return person.endDate;
+    return last && last > person.endDate ? last : person.endDate;
+  }
+  if (person.relEnd && person.relEndSource === 'manual') return ym(person.relEnd) + '-01';
+  return last;
+}
+
+function relStartYm(person) { return ym(relStartDate(person)); }
+function relEndYm(person) { return ym(relEndDate(person)); }
 
 function relSpanDays(person) {
   const start = relStartDate(person);
   if (!start) return null;
-  const endYm = relEndYm(person);
-  const end = person.endDate || (endYm ? endYm + '-28' : TODAY());
-  return Math.max(0, daysBetween(start, end > TODAY() && !endYm ? TODAY() : end));
+  const end = relEndDate(person) || TODAY();
+  return Math.max(0, daysBetween(start, end > TODAY() ? TODAY() : end));
 }
 
 // Under three months, report the exact days; beyond that, months and years.
@@ -2259,7 +2289,8 @@ function classifyRelationship(person) {
 
   // A period entered by hand means he is recording something from memory, so the
   // duration is the reliable signal — there may be no dates or messages logged.
-  const handEntered = !!(person.relStart || person.relEnd);
+  const handEntered = person.relStartSource === 'manual' || person.relEndSource === 'manual'
+    || (!(person.conversationDays || []).length && !(person.dates || []).length && !!person.endDate);
 
   if (person.stage === 'Relationship' || handEntered) {
     if (months >= 12) return 'Long-term relationship';
@@ -2284,8 +2315,7 @@ function classifyRelationship(person) {
 function closureState(person) {
   const end = relEndYm(person);
   // Friend-zoned is live, just not romantic — it should not read as finished.
-  const isClosed = person.stage === 'Ended' || (!!person.relEnd && person.stage !== 'Friend-zoned');
-  if (!isClosed) return { closed: false, label: '', monthsAgo: null };
+  if (!isClosedRecord(person)) return { closed: false, label: '', monthsAgo: null };
   const monthsAgo = end ? monthsBetweenYm(end, ym(TODAY())) : null;
   let label = 'Closed';
   if (monthsAgo === null) label = 'Closed — date unknown';
@@ -4992,9 +5022,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "interestLevel": integer 0-100 — for a live connection, her interest level now. For one that is over, her interest level at its highest point, which tells him what he was actually working with, judged from behaviour, not words. Be honest and specific rather than generous. If there is too little evidence, use 50 and say so in the status.
 "vibe": string — three to five words. For a live connection, the temperature now. For one that is over, what it amounted to, e.g. "Ran out of road", "She was never in it", "Good while it lasted", e.g. "High interest, moving fast", "Polite, low interest", "Cooling since the second date", "Too early to call".
 "status": string — ONE to THREE short paragraphs, addressed to him, and no more. If it is live, what is actually happening between you and her; if it is over, what happened and why. Lead with the thing that matters most. Cut anything he already knows — he wrote half this record. Under 180 words in total. Cite the concrete evidence: what you wrote after a date, who is doing the chasing, how long it has run, what has been agreed or dodged. Justify the interest level number. If the record is thin, say what is missing rather than filling the gap.
-"relationshipStart": string or null — "YYYY-MM", the month this began, judged from the record: the month you matched, or the first contact you can see. Null only if there is nothing to go on.
-"relationshipEnd": string or null — "YYYY-MM", the month it ended, but ONLY if it is genuinely over: she ended it, you ended it, or it has faded with no contact for months and nothing arranged. Null if it is still live, even if it is going badly. Do not close something down over a fortnight's quiet.
-"isOver": true or false — your judgement on whether this is finished. Be honest rather than hopeful: months of silence with no arrangement is finished, whatever either of you last said.
+"isOver": true or false — your judgement on whether this is finished: she ended it, you ended it, or it has faded with no contact for months and nothing arranged. Be honest rather than hopeful: months of silence with no arrangement is finished, whatever either of you last said. But do not close something down over a fortnight's quiet, and false if it is still live, even if it is going badly.
 "flags": array of objects {"flag": string (a few words), "why": string (one sentence on what it tends to mean), "signal": "green" or "amber" or "red"} — the signals worth him seeing, good and bad. GREEN for genuinely good signs: she initiates, she is straightforward about what she wants, she turns up and is on time, she reschedules herself when something clashes, she is warm about her own life rather than bitter. AMBER for things to watch. RED for the serious ones. Include anything he has clocked himself. List green signals as readily as red ones — a read that only ever finds problems is not an honest read. Empty array only if there is genuinely nothing either way.
 "alignment": string or null — one sentence on whether what he wants and what she is doing point the same way. Null if you do not know his intention.
 "dateNotes": array of objects {"date": "YYYY-MM-DD", "read": string} — one entry for each COMPLETED date in the timeline, in date order. "read" is one or two sentences of YOUR interpretation of that particular meeting: what it tells you about her interest level and where things stood after it. Do not repeat your own notes back at you — you wrote them and can read them. Interpret them instead. If you wrote nothing about a date, say what that silence leaves unknown. Empty array if there are no completed dates.
@@ -5034,14 +5062,14 @@ function buildCoachContext(person, brief) {
   const p = { ...emptyProfile(), ...(person.profile || {}) };
   const closure = closureState(person);
   const span = relSpanMonths(person);
-  const startYm = relStartYm(person), endYm = relEndYm(person);
+  const startDay = relStartDate(person), endDay = relEndDate(person);
   lines.push('Name: ' + person.name);
   lines.push('Stage: ' + person.stage);
   lines.push('What this was: ' + classifyRelationship(person)
     + (person.relType ? ' (your own classification)' : ' (judged from the record — challenge it if it looks wrong)'));
-  if (startYm) {
-    lines.push('Ran from ' + startYm + (endYm ? ' to ' + endYm : ' to now')
-      + (span !== null ? ' — ' + formatSpan(span) : ''));
+  if (startDay) {
+    lines.push('Ran from ' + startDay + (endDay ? ' to ' + endDay : ' to now')
+      + ' — ' + formatSpanDetailed(person));
   }
   if (person.stage === 'Friend-zoned') {
     lines.push('SHE HAS FRIEND-ZONED HIM. Still in his life, romantically closed. Do not plan a route back in.');
@@ -5283,8 +5311,6 @@ async function generateCoachSummary(person, onProgress) {
           : f.severity === 'serious' ? 'red' : f.severity === 'watch' ? 'amber' : 'amber',
       })).filter(f => f.flag),
     alignment: String(result.alignment || '').trim(),
-    relationshipStart: /^\d{4}-\d{2}$/.test(String(result.relationshipStart || '')) ? result.relationshipStart : '',
-    relationshipEnd: /^\d{4}-\d{2}$/.test(String(result.relationshipEnd || '')) ? result.relationshipEnd : '',
     isOver: result.isOver === true,
     dateNotes: Array.isArray(result.dateNotes)
       ? result.dateNotes.map(d => ({ date: String(d.date || '').slice(0, 10), read: String(d.read || '').trim() }))
@@ -5954,12 +5980,23 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.0.0';
+const APP_VERSION = '4.1.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.1.0', date: '2026-12-05', changes: [
+      ['changed', 'Start and end are worked out from exact dates and update by themselves: the start is the earliest of the match date, her first chat, date or contact note; the end is her last contact once it is over'],
+      ['changed', 'An end date you type stands. One the app sets (from "it\'s over" or the coaches) moves on if anything later is logged'],
+      ['removed', 'The Started and Ended month boxes. The edit screen shows the period it worked out instead'],
+      ['changed', 'The coaches no longer guess months. When they judge it over, it closes on the day of the last contact, not the 1st of a month'],
+      ['fixed', 'A month the coaches guessed could override the exact match date as the start. Guessed months are cleared, and old "1st of the month" end dates follow the real last contact'],
+      ['fixed', 'A contact note dated in the future by mistake could hide the real last contact'],
+      ['changed', 'Her header shows exact dates, e.g. 12 Mar 2026 – now'],
+    ],
+  },
   {
     version: '4.0.0', date: '2026-12-05', changes: [
       ['added', 'Adding anyone now asks for two ratings, each out of five: physical attraction and profile attraction. Both are required, whether you add her by hand, from a profile or from a chat. For someone met in person, profile attraction means how she came across'],
@@ -7257,25 +7294,20 @@ function RelationshipTracker() {
         // Every read keeps its own earlier guess current — but never touches a
         // month he typed in himself. That is what "update the stats on every
         // read" means without it being able to overwrite something he asserted.
-        if (p.relStartSource !== 'manual' && read.relationshipStart) {
-          next.relStart = read.relationshipStart;
-          next.relStartSource = 'read';
-        }
-        if (p.relEndSource !== 'manual' && read.relationshipEnd && read.isOver) {
-          next.relEnd = read.relationshipEnd;
-          next.relEndSource = 'read';
-          if (p.stage !== 'Ended') {
-            next.stage = 'Ended';
-            next.endDate = p.endDate || read.relationshipEnd + '-01';
-            next.endReason = p.endReason || 'Faded out';
-            next.stageHistory = appendStageHistory(p.stageHistory, 'Ended', next.endDate);
-            justEnded = true;
-          }
+        // The coaches judging it over closes it, dated by the last thing that
+        // actually happened — exact, and it moves on if anything later turns up.
+        if (read.isOver && p.stage !== 'Ended' && p.stage !== 'Friend-zoned') {
+          next.stage = 'Ended';
+          next.endDate = p.endDate || lastRealActivity(p) || TODAY();
+          next.endDateSource = p.endDate ? (p.endDateSource || 'manual') : 'auto';
+          next.endReason = p.endReason || 'Faded out';
+          next.stageHistory = appendStageHistory(p.stageHistory, 'Ended', next.endDate);
+          justEnded = next.endDate;
         }
         return next;
       }));
       setCoachErrorFor(id, '');
-      if (justEnded) setNotice('Marked as ended in ' + read.relationshipEnd + ' — change it in Edit if that is wrong.');
+      if (justEnded) setNotice('Marked as ended on ' + formatShortDate(justEnded) + ', the last contact — change it in Edit if that is wrong.');
       else if (opts && opts.first && selectedIdRef.current !== id) setNotice('The coaches\' first read on ' + person.name + ' is ready.');
     } catch (e) {
       setCoachErrorFor(id, friendlyExtractError(e) || 'Could not get a read right now.');
@@ -7341,12 +7373,12 @@ function RelationshipTracker() {
   // into her — so the quiet counter reflects reality.
   async function closeOutRelationship() {
     if (!selected) return;
-    const endYm = ym(activityRank(selected)) || ym(TODAY());
+    const end = selected.endDate || lastRealActivity(selected) || TODAY();
     await persist(peopleRef.current.map(p => p.id === selected.id
-      ? { ...p, stage: 'Ended', relEnd: p.relEnd || endYm, endDate: p.endDate || activityRank(p) || TODAY(),
-          endReason: p.endReason || 'Faded out' }
+      ? { ...p, stage: 'Ended', endDate: end, endDateSource: p.endDate ? (p.endDateSource || 'manual') : 'auto',
+          endReason: p.endReason || 'Faded out', stageHistory: appendStageHistory(p.stageHistory, 'Ended', end) }
       : p));
-    setNotice('Marked as ended in ' + endYm + '. Edit the details if that is not right.');
+    setNotice('Marked as ended on ' + formatShortDate(end) + ', the last contact. Edit the details if that is not right.');
   }
 
   function askConfirm(opts) { setConfirmAction(opts); }
@@ -7409,9 +7441,6 @@ function RelationshipTracker() {
   }
   async function savePersonForm() {
     if (!personForm.name.trim()) { setError('Name is required.'); return; }
-    // A month typed into this form is him telling the app a fact, not the read's
-    // best guess — once set this way, a later read must never quietly overwrite
-    // it. Clearing the field back to blank hands it back to the read to fill.
     const { originTouched, ...formFields } = personForm;
     const withSource = {
       ...formFields,
@@ -7419,8 +7448,6 @@ function RelationshipTracker() {
       // here; an older record nobody touched keeps the channel it had.
       meetingChannel: originTouched && formFields.origin && formFields.origin.how
         ? originChannel(formFields.origin) : formFields.meetingChannel,
-      relStartSource: personForm.relStart ? 'manual' : '',
-      relEndSource: personForm.relEnd ? 'manual' : '',
     };
     if (personEditId === 'new') {
       const missing = firstImpressionsMissing(newFirstImp);
@@ -8053,11 +8080,11 @@ function RelationshipTracker() {
                 </div>
                 <div className="mt-1 text-sm text-stone-600 space-y-0.5">
                   {(() => {
-                    const start = relStartYm(selected), end = relEndYm(selected);
+                    const start = relStartDate(selected), end = relEndDate(selected);
                     if (!start) return null;
                     const span = relSpanMonths(selected);
                     const closure = closureState(selected);
-                    const fmt = m => m ? new Date(m + '-01T00:00:00').toLocaleDateString('en-IE', { month: 'short', year: 'numeric' }) : '';
+                    const fmt = formatShortDate;
                     return (
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <Calendar className="w-3.5 h-3.5 shrink-0" />
@@ -8119,7 +8146,7 @@ function RelationshipTracker() {
                 {selected.stage === 'Ended' && (
                   <div className="mt-2 text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2">
                     <div className="flex items-center gap-1.5 font-medium text-stone-800"><Flag className="w-3.5 h-3.5" /> {selected.endReason || 'Ended'}</div>
-                    {selected.endDate && <div>Ended {formatShortDate(selected.endDate)}</div>}
+                    {relEndDate(selected) && <div>Ended {formatShortDate(relEndDate(selected))}{selected.endDateSource !== 'manual' ? ' (last contact)' : ''}</div>}
                   </div>
                 )}
                 </div>
@@ -8927,22 +8954,16 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
           {STAGES.map(s => <option key={s} value={s}>{s}</option>)}
         </select>
       </Field>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="Started" hint="Month">
-          <input type="month" value={form.relStart} onChange={e => setForm(f => ({ ...f, relStart: e.target.value }))}
-            className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
-        </Field>
-        <Field label="Ended" hint="Month, if over">
-          <input type="month" value={form.relEnd} onChange={e => setForm(f => ({ ...f, relEnd: e.target.value }))}
-            className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
-        </Field>
-      </div>
-      {form.relStart && (
-        <p className="text-xs text-stone-500 -mt-1">
-          {formatSpan(monthsBetweenYm(form.relStart, form.relEnd || TODAY().slice(0, 7)))}
-          {form.relEnd ? '' : ' so far'}
-        </p>
-      )}
+      {(() => {
+        // Worked out, not typed: the date above, her chats and dates, and the end date below.
+        const start = relStartDate(form), end = relEndDate(form);
+        return start ? (
+          <p className="text-xs text-stone-500" data-period>
+            {formatShortDate(start)} – {end ? formatShortDate(end) : 'now'} · {formatSpanDetailed(form)}.
+            {' '}Worked out from the date above, her chats and dates{form.stage === 'Ended' ? ' and the end date' : ''} — it updates by itself.
+          </p>
+        ) : null;
+      })()}
       <Field label="What it was" hint="Leave blank to have it judged from the record">
         <select value={form.relType} onChange={e => setForm(f => ({ ...f, relType: e.target.value }))}
           className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900">
@@ -8968,8 +8989,8 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
               {END_REASONS.map(r => <option key={r} value={r}>{r}</option>)}
             </select>
           </Field>
-          <Field label="End date">
-            <input type="date" value={form.endDate} onChange={e => setForm(f => ({ ...f, endDate: e.target.value }))}
+          <Field label="End date" hint={form.endDateSource === 'manual' ? 'Set by you.' : 'Blank or untouched: the last contact, and it moves on if anything later is logged.'}>
+            <input type="date" value={form.endDate} onChange={e => setForm(f => ({ ...f, endDate: e.target.value, endDateSource: e.target.value ? 'manual' : '' }))}
               onFocus={focusScroll} style={fieldScrollMargin}
               className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
           </Field>
@@ -13093,7 +13114,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-05 16:36 GMT';
+const BUILD_STAMP = '2026-12-05 17:11 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -14199,6 +14220,19 @@ function backfillPerson(p) {
   // overwrite something he entered before this existed.
   if (out.relStartSource === undefined) out.relStartSource = out.relStart ? 'manual' : '';
   if (out.relEndSource === undefined) out.relEndSource = out.relEnd ? 'manual' : '';
+  // Months the coaches guessed are no longer kept: start and end now come from
+  // exact dates. An end date older versions set to the 1st of the guessed month
+  // is handed back to the app to follow the record.
+  if (out.relStartSource === 'read') {
+    out.relStart = '';
+    out.relStartSource = '';
+  }
+  if (out.relEndSource === 'read') {
+    if (out.endDate && out.relEnd && out.endDate === ym(out.relEnd) + '-01' && !out.endDateSource) out.endDateSource = 'auto';
+    out.relEnd = '';
+    out.relEndSource = '';
+  }
+  if (out.endDateSource === undefined) out.endDateSource = out.endDate ? 'manual' : '';
   return out;
 }
 
@@ -15115,36 +15149,52 @@ function formatSpan(months) {
   return rem ? yPart + ' ' + rem + (rem === 1 ? ' month' : ' months') : yPart;
 }
 
-// Start of the relationship: whatever he recorded, else the match, else the
-// first thing on the timeline.
-function relStartYm(person) {
-  if (person.relStart) return ym(person.relStart);
-  if (person.dateMet) return ym(person.dateMet);
-  const first = [...(person.conversationDays || []).map(d => d.date), ...(person.dates || []).map(d => d.date)].filter(Boolean).sort()[0];
-  return ym(first);
+// Start and end come from exact dates the app already holds — the day you
+// matched or met (asked when she is added), every chat day and date, and the
+// day it ended — so they move by themselves as the record grows. A month typed
+// into older versions is kept only as evidence, never in place of a real date.
+
+// The earliest real evidence: the match/met date, the first chat day, the first
+// date. A chat older than the match date moves the start back.
+function relStartDate(person) {
+  const evidence = [person.dateMet, ...(person.conversationDays || []).map(d => d.date), ...(person.dates || []).map(d => d.date), ...(person.contactLog || []).map(c => c.date), person.relStart && person.relStartSource === 'manual' ? ym(person.relStart) + '-01' : ''].filter(x => /^\d{4}-\d{2}-\d{2}$/.test(String(x || ''))).sort();
+  return evidence[0] || '';
 }
-function relEndYm(person) {
-  if (person.relEnd) return ym(person.relEnd);
-  if (person.endDate) return ym(person.endDate);
-  if (person.stage === 'Ended') return ym(activityRank(person));
-  return '';
+function isClosedRecord(person) {
+  if (person.stage === 'Friend-zoned') return false;
+  return person.stage === 'Ended' || !!person.relEnd && person.relEndSource === 'manual';
 }
 
-// Months are too coarse early on: "0 months" or "1 month" says nothing when you
-// are three weeks in. Days come from the real start date, not the month.
-function relStartDate(person) {
-  if (person.dateMet) return person.dateMet;
-  const first = [...(person.conversationDays || []).map(d => d.date), ...(person.dates || []).map(d => d.date)].filter(Boolean).sort()[0];
-  if (first) return first;
-  if (person.relStart) return person.relStart + '-01';
-  return '';
+// The last thing that actually happened, never a date still in the future.
+function lastRealActivity(person) {
+  const today = TODAY();
+  const past = [person.lastContact, ...(person.conversationDays || []).map(d => d.date), ...(person.conversationLog || []).map(c => c.date), ...(person.dates || []).filter(d => d && d.status !== 'Upcoming' && d.status !== 'Proposed').map(d => d.date), ...(person.contactLog || []).map(c => c.date)].filter(Boolean).filter(d => d <= today).sort();
+  return past[past.length - 1] || '';
+}
+
+// Only once it is over. An end date he typed stands. One set by the app (from
+// "it's over", or a read) follows the record: anything logged later moves it on.
+function relEndDate(person) {
+  if (!isClosedRecord(person)) return '';
+  const last = lastRealActivity(person);
+  if (person.endDate) {
+    if (person.endDateSource === 'manual') return person.endDate;
+    return last && last > person.endDate ? last : person.endDate;
+  }
+  if (person.relEnd && person.relEndSource === 'manual') return ym(person.relEnd) + '-01';
+  return last;
+}
+function relStartYm(person) {
+  return ym(relStartDate(person));
+}
+function relEndYm(person) {
+  return ym(relEndDate(person));
 }
 function relSpanDays(person) {
   const start = relStartDate(person);
   if (!start) return null;
-  const endYm = relEndYm(person);
-  const end = person.endDate || (endYm ? endYm + '-28' : TODAY());
-  return Math.max(0, daysBetween(start, end > TODAY() && !endYm ? TODAY() : end));
+  const end = relEndDate(person) || TODAY();
+  return Math.max(0, daysBetween(start, end > TODAY() ? TODAY() : end));
 }
 
 // Under three months, report the exact days; beyond that, months and years.
@@ -15181,7 +15231,7 @@ function classifyRelationship(person) {
 
   // A period entered by hand means he is recording something from memory, so the
   // duration is the reliable signal — there may be no dates or messages logged.
-  const handEntered = !!(person.relStart || person.relEnd);
+  const handEntered = person.relStartSource === 'manual' || person.relEndSource === 'manual' || !(person.conversationDays || []).length && !(person.dates || []).length && !!person.endDate;
   if (person.stage === 'Relationship' || handEntered) {
     if (months >= 12) return 'Long-term relationship';
     if (months >= 6) return 'Relationship';
@@ -15204,8 +15254,7 @@ function classifyRelationship(person) {
 function closureState(person) {
   const end = relEndYm(person);
   // Friend-zoned is live, just not romantic — it should not read as finished.
-  const isClosed = person.stage === 'Ended' || !!person.relEnd && person.stage !== 'Friend-zoned';
-  if (!isClosed) return {
+  if (!isClosedRecord(person)) return {
     closed: false,
     label: '',
     monthsAgo: null
@@ -18306,9 +18355,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "interestLevel": integer 0-100 — for a live connection, her interest level now. For one that is over, her interest level at its highest point, which tells him what he was actually working with, judged from behaviour, not words. Be honest and specific rather than generous. If there is too little evidence, use 50 and say so in the status.
 "vibe": string — three to five words. For a live connection, the temperature now. For one that is over, what it amounted to, e.g. "Ran out of road", "She was never in it", "Good while it lasted", e.g. "High interest, moving fast", "Polite, low interest", "Cooling since the second date", "Too early to call".
 "status": string — ONE to THREE short paragraphs, addressed to him, and no more. If it is live, what is actually happening between you and her; if it is over, what happened and why. Lead with the thing that matters most. Cut anything he already knows — he wrote half this record. Under 180 words in total. Cite the concrete evidence: what you wrote after a date, who is doing the chasing, how long it has run, what has been agreed or dodged. Justify the interest level number. If the record is thin, say what is missing rather than filling the gap.
-"relationshipStart": string or null — "YYYY-MM", the month this began, judged from the record: the month you matched, or the first contact you can see. Null only if there is nothing to go on.
-"relationshipEnd": string or null — "YYYY-MM", the month it ended, but ONLY if it is genuinely over: she ended it, you ended it, or it has faded with no contact for months and nothing arranged. Null if it is still live, even if it is going badly. Do not close something down over a fortnight's quiet.
-"isOver": true or false — your judgement on whether this is finished. Be honest rather than hopeful: months of silence with no arrangement is finished, whatever either of you last said.
+"isOver": true or false — your judgement on whether this is finished: she ended it, you ended it, or it has faded with no contact for months and nothing arranged. Be honest rather than hopeful: months of silence with no arrangement is finished, whatever either of you last said. But do not close something down over a fortnight's quiet, and false if it is still live, even if it is going badly.
 "flags": array of objects {"flag": string (a few words), "why": string (one sentence on what it tends to mean), "signal": "green" or "amber" or "red"} — the signals worth him seeing, good and bad. GREEN for genuinely good signs: she initiates, she is straightforward about what she wants, she turns up and is on time, she reschedules herself when something clashes, she is warm about her own life rather than bitter. AMBER for things to watch. RED for the serious ones. Include anything he has clocked himself. List green signals as readily as red ones — a read that only ever finds problems is not an honest read. Empty array only if there is genuinely nothing either way.
 "alignment": string or null — one sentence on whether what he wants and what she is doing point the same way. Null if you do not know his intention.
 "dateNotes": array of objects {"date": "YYYY-MM-DD", "read": string} — one entry for each COMPLETED date in the timeline, in date order. "read" is one or two sentences of YOUR interpretation of that particular meeting: what it tells you about her interest level and where things stood after it. Do not repeat your own notes back at you — you wrote them and can read them. Interpret them instead. If you wrote nothing about a date, say what that silence leaves unknown. Empty array if there are no completed dates.
@@ -18353,13 +18400,13 @@ function buildCoachContext(person, brief) {
   };
   const closure = closureState(person);
   const span = relSpanMonths(person);
-  const startYm = relStartYm(person),
-    endYm = relEndYm(person);
+  const startDay = relStartDate(person),
+    endDay = relEndDate(person);
   lines.push('Name: ' + person.name);
   lines.push('Stage: ' + person.stage);
   lines.push('What this was: ' + classifyRelationship(person) + (person.relType ? ' (your own classification)' : ' (judged from the record — challenge it if it looks wrong)'));
-  if (startYm) {
-    lines.push('Ran from ' + startYm + (endYm ? ' to ' + endYm : ' to now') + (span !== null ? ' — ' + formatSpan(span) : ''));
+  if (startDay) {
+    lines.push('Ran from ' + startDay + (endDay ? ' to ' + endDay : ' to now') + ' — ' + formatSpanDetailed(person));
   }
   if (person.stage === 'Friend-zoned') {
     lines.push('SHE HAS FRIEND-ZONED HIM. Still in his life, romantically closed. Do not plan a route back in.');
@@ -18555,8 +18602,6 @@ async function generateCoachSummary(person, onProgress) {
       signal: ['green', 'amber', 'red'].includes(f.signal) ? f.signal : f.severity === 'serious' ? 'red' : f.severity === 'watch' ? 'amber' : 'amber'
     })).filter(f => f.flag),
     alignment: String(result.alignment || '').trim(),
-    relationshipStart: /^\d{4}-\d{2}$/.test(String(result.relationshipStart || '')) ? result.relationshipStart : '',
-    relationshipEnd: /^\d{4}-\d{2}$/.test(String(result.relationshipEnd || '')) ? result.relationshipEnd : '',
     isOver: result.isOver === true,
     dateNotes: Array.isArray(result.dateNotes) ? result.dateNotes.map(d => ({
       date: String(d.date || '').slice(0, 10),
@@ -19282,12 +19327,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.0.0';
+const APP_VERSION = '4.1.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.1.0',
+  date: '2026-12-05',
+  changes: [['changed', 'Start and end are worked out from exact dates and update by themselves: the start is the earliest of the match date, her first chat, date or contact note; the end is her last contact once it is over'], ['changed', 'An end date you type stands. One the app sets (from "it\'s over" or the coaches) moves on if anything later is logged'], ['removed', 'The Started and Ended month boxes. The edit screen shows the period it worked out instead'], ['changed', 'The coaches no longer guess months. When they judge it over, it closes on the day of the last contact, not the 1st of a month'], ['fixed', 'A month the coaches guessed could override the exact match date as the start. Guessed months are cleared, and old "1st of the month" end dates follow the real last contact'], ['fixed', 'A contact note dated in the future by mistake could hide the real last contact'], ['changed', 'Her header shows exact dates, e.g. 12 Mar 2026 – now']]
+}, {
   version: '4.0.0',
   date: '2026-12-05',
   changes: [['added', 'Adding anyone now asks for two ratings, each out of five: physical attraction and profile attraction. Both are required, whether you add her by hand, from a profile or from a chat. For someone met in person, profile attraction means how she came across'], ['added', 'Your starting interest level is worked out from the two ratings (3 and 3 is 50%, 5 and 5 is 90%; looks count slightly more). It follows the ratings until you move it yourself'], ['added', 'What you want from dating is now set once in Settings and applies to everyone, with your own words if you like. It syncs to your other devices with the rest of your data, encrypted. Anyone can be given something different under Where you stand'], ['added', 'The coaches give their first read as soon as she is saved, built on her profile, how it started, your two ratings and what you want. From a chat import, it runs once the chat is in'], ['changed', 'The coaches are told what the ratings mean: they describe your appetite, not her interest, and often do not change the move at all'], ['changed', 'A read is marked out of date when what you want, your ratings or anything else under Where you stand changes after it'], ['changed', 'Where you stand shows physical and profile attraction in place of the single attraction rating. An older single rating is kept and still shown until you rate both'], ['fixed', 'Leaving out the name when adding from a profile was blocked with no message']]
@@ -20449,25 +20498,20 @@ function RelationshipTracker() {
         // Every read keeps its own earlier guess current — but never touches a
         // month he typed in himself. That is what "update the stats on every
         // read" means without it being able to overwrite something he asserted.
-        if (p.relStartSource !== 'manual' && read.relationshipStart) {
-          next.relStart = read.relationshipStart;
-          next.relStartSource = 'read';
-        }
-        if (p.relEndSource !== 'manual' && read.relationshipEnd && read.isOver) {
-          next.relEnd = read.relationshipEnd;
-          next.relEndSource = 'read';
-          if (p.stage !== 'Ended') {
-            next.stage = 'Ended';
-            next.endDate = p.endDate || read.relationshipEnd + '-01';
-            next.endReason = p.endReason || 'Faded out';
-            next.stageHistory = appendStageHistory(p.stageHistory, 'Ended', next.endDate);
-            justEnded = true;
-          }
+        // The coaches judging it over closes it, dated by the last thing that
+        // actually happened — exact, and it moves on if anything later turns up.
+        if (read.isOver && p.stage !== 'Ended' && p.stage !== 'Friend-zoned') {
+          next.stage = 'Ended';
+          next.endDate = p.endDate || lastRealActivity(p) || TODAY();
+          next.endDateSource = p.endDate ? p.endDateSource || 'manual' : 'auto';
+          next.endReason = p.endReason || 'Faded out';
+          next.stageHistory = appendStageHistory(p.stageHistory, 'Ended', next.endDate);
+          justEnded = next.endDate;
         }
         return next;
       }));
       setCoachErrorFor(id, '');
-      if (justEnded) setNotice('Marked as ended in ' + read.relationshipEnd + ' — change it in Edit if that is wrong.');else if (opts && opts.first && selectedIdRef.current !== id) setNotice('The coaches\' first read on ' + person.name + ' is ready.');
+      if (justEnded) setNotice('Marked as ended on ' + formatShortDate(justEnded) + ', the last contact — change it in Edit if that is wrong.');else if (opts && opts.first && selectedIdRef.current !== id) setNotice('The coaches\' first read on ' + person.name + ' is ready.');
     } catch (e) {
       setCoachErrorFor(id, friendlyExtractError(e) || 'Could not get a read right now.');
     }
@@ -20535,15 +20579,16 @@ function RelationshipTracker() {
   // into her — so the quiet counter reflects reality.
   async function closeOutRelationship() {
     if (!selected) return;
-    const endYm = ym(activityRank(selected)) || ym(TODAY());
+    const end = selected.endDate || lastRealActivity(selected) || TODAY();
     await persist(peopleRef.current.map(p => p.id === selected.id ? {
       ...p,
       stage: 'Ended',
-      relEnd: p.relEnd || endYm,
-      endDate: p.endDate || activityRank(p) || TODAY(),
-      endReason: p.endReason || 'Faded out'
+      endDate: end,
+      endDateSource: p.endDate ? p.endDateSource || 'manual' : 'auto',
+      endReason: p.endReason || 'Faded out',
+      stageHistory: appendStageHistory(p.stageHistory, 'Ended', end)
     } : p));
-    setNotice('Marked as ended in ' + endYm + '. Edit the details if that is not right.');
+    setNotice('Marked as ended on ' + formatShortDate(end) + ', the last contact. Edit the details if that is not right.');
   }
   function askConfirm(opts) {
     setConfirmAction(opts);
@@ -20628,9 +20673,6 @@ function RelationshipTracker() {
       setError('Name is required.');
       return;
     }
-    // A month typed into this form is him telling the app a fact, not the read's
-    // best guess — once set this way, a later read must never quietly overwrite
-    // it. Clearing the field back to blank hands it back to the read to fill.
     const {
       originTouched,
       ...formFields
@@ -20639,9 +20681,7 @@ function RelationshipTracker() {
       ...formFields,
       // The channel follows the origin whenever the origin was set or changed
       // here; an older record nobody touched keeps the channel it had.
-      meetingChannel: originTouched && formFields.origin && formFields.origin.how ? originChannel(formFields.origin) : formFields.meetingChannel,
-      relStartSource: personForm.relStart ? 'manual' : '',
-      relEndSource: personForm.relEnd ? 'manual' : ''
+      meetingChannel: originTouched && formFields.origin && formFields.origin.how ? originChannel(formFields.origin) : formFields.meetingChannel
     };
     if (personEditId === 'new') {
       const missing = firstImpressionsMissing(newFirstImp);
@@ -21333,15 +21373,12 @@ function RelationshipTracker() {
     }, selected.stage)), /*#__PURE__*/React.createElement("div", {
       className: "mt-1 text-sm text-stone-600 space-y-0.5"
     }, (() => {
-      const start = relStartYm(selected),
-        end = relEndYm(selected);
+      const start = relStartDate(selected),
+        end = relEndDate(selected);
       if (!start) return null;
       const span = relSpanMonths(selected);
       const closure = closureState(selected);
-      const fmt = m => m ? new Date(m + '-01T00:00:00').toLocaleDateString('en-IE', {
-        month: 'short',
-        year: 'numeric'
-      }) : '';
+      const fmt = formatShortDate;
       return /*#__PURE__*/React.createElement("div", {
         className: "flex items-center gap-1.5 flex-wrap"
       }, /*#__PURE__*/React.createElement(Calendar, {
@@ -21392,7 +21429,7 @@ function RelationshipTracker() {
       className: "flex items-center gap-1.5 font-medium text-stone-800"
     }, /*#__PURE__*/React.createElement(Flag, {
       className: "w-3.5 h-3.5"
-    }), " ", selected.endReason || 'Ended'), selected.endDate && /*#__PURE__*/React.createElement("div", null, "Ended ", formatShortDate(selected.endDate))))), /*#__PURE__*/React.createElement("div", {
+    }), " ", selected.endReason || 'Ended'), relEndDate(selected) && /*#__PURE__*/React.createElement("div", null, "Ended ", formatShortDate(relEndDate(selected)), selected.endDateSource !== 'manual' ? ' (last contact)' : '')))), /*#__PURE__*/React.createElement("div", {
       className: "flex flex-col gap-1 shrink-0"
     }, /*#__PURE__*/React.createElement("button", {
       onClick: () => startEditPerson(selected),
@@ -22292,33 +22329,15 @@ function PersonFormModal({
   }, STAGES.map(s => /*#__PURE__*/React.createElement("option", {
     key: s,
     value: s
-  }, s)))), /*#__PURE__*/React.createElement("div", {
-    className: "grid grid-cols-2 gap-2"
-  }, /*#__PURE__*/React.createElement(Field, {
-    label: "Started",
-    hint: "Month"
-  }, /*#__PURE__*/React.createElement("input", {
-    type: "month",
-    value: form.relStart,
-    onChange: e => setForm(f => ({
-      ...f,
-      relStart: e.target.value
-    })),
-    className: "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
-  })), /*#__PURE__*/React.createElement(Field, {
-    label: "Ended",
-    hint: "Month, if over"
-  }, /*#__PURE__*/React.createElement("input", {
-    type: "month",
-    value: form.relEnd,
-    onChange: e => setForm(f => ({
-      ...f,
-      relEnd: e.target.value
-    })),
-    className: "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
-  }))), form.relStart && /*#__PURE__*/React.createElement("p", {
-    className: "text-xs text-stone-500 -mt-1"
-  }, formatSpan(monthsBetweenYm(form.relStart, form.relEnd || TODAY().slice(0, 7))), form.relEnd ? '' : ' so far'), /*#__PURE__*/React.createElement(Field, {
+  }, s)))), (() => {
+    // Worked out, not typed: the date above, her chats and dates, and the end date below.
+    const start = relStartDate(form),
+      end = relEndDate(form);
+    return start ? /*#__PURE__*/React.createElement("p", {
+      className: "text-xs text-stone-500",
+      "data-period": true
+    }, formatShortDate(start), " – ", end ? formatShortDate(end) : 'now', " · ", formatSpanDetailed(form), ".", ' ', "Worked out from the date above, her chats and dates", form.stage === 'Ended' ? ' and the end date' : '', " — it updates by itself.") : null;
+  })(), /*#__PURE__*/React.createElement(Field, {
     label: "What it was",
     hint: "Leave blank to have it judged from the record"
   }, /*#__PURE__*/React.createElement("select", {
@@ -22366,13 +22385,15 @@ function PersonFormModal({
     key: r,
     value: r
   }, r)))), /*#__PURE__*/React.createElement(Field, {
-    label: "End date"
+    label: "End date",
+    hint: form.endDateSource === 'manual' ? 'Set by you.' : 'Blank or untouched: the last contact, and it moves on if anything later is logged.'
   }, /*#__PURE__*/React.createElement("input", {
     type: "date",
     value: form.endDate,
     onChange: e => setForm(f => ({
       ...f,
-      endDate: e.target.value
+      endDate: e.target.value,
+      endDateSource: e.target.value ? 'manual' : ''
     })),
     onFocus: focusScroll,
     style: fieldScrollMargin,
