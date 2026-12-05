@@ -32,6 +32,7 @@ seeded structured textures — never flat fills or per-pixel noise).
 | `smoke.js` | The app boots with no errors |
 | `tests/crypto.test.js` | Encryption core: seals and opens, refuses wrong passphrases and tampering |
 | `tests/encryption.test.js` | Encrypted sync across devices against a simulated GitHub with full Gist history; backups |
+| `tests/person-page.test.js` | Her page order, Next up and follow-ups, dates in the timeline, folds, one date format |
 | `tests/home.test.js` | Home list shows last real contact, never a booked date |
 | `tests/condense.test.js` | Chat days condensed to one sentence and up to 3 highlights; Full chat screen; Tidy up |
 | `tests/chat-dates.test.js` | Chat days come from the confirmed capture date, never the reader's guess; moving a wrongly dated day |

@@ -98,7 +98,7 @@ const pressed=(u,re)=>!!u.byText('[data-origin-fields] button[aria-pressed="true
   check(close,'crops match the true photo sizes within 2% despite sloppy boxes ('+dims.join(', ')+' vs '+want.join(', ')+')');
   check(s.photos.some(p=>p.height>p.width*1.2)&&!s.photos.every(p=>Math.abs(p.width-p.height)<10),'portrait crops stay portrait, not squared');
   check(s.photos.every(p=>p.faceBox),'face position stored for framing tiles');
-  check(/Matched on Hinge · she liked you first/.test(u.root().textContent),'person page says how it started');
+  check(/Matched on Hinge, \d{1,2} \w{3} \d{4} · she liked you first/.test(u.root().textContent),'person page says how it started');
   check(!u.errs.length,'no runtime errors '+JSON.stringify(u.errs.slice(0,2)));
 
   // ===== 2. same profile again → recognised by photos =====

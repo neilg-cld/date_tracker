@@ -22,6 +22,7 @@
 .italic{font-style:italic}
 .pr-14{padding-right:3.5rem}.right-2{right:.5rem}.top-2{top:.5rem}
 .z-10{z-index:10}
+.mr-1\.5{margin-right:.375rem}.align-middle{vertical-align:middle}
 .hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255/var(--tw-text-opacity,1))}.pb-2\.5{padding-bottom:.625rem}
 .pr-2\.5{padding-right:.625rem}
 .ml-1\.5{margin-left:.375rem}
@@ -32,6 +33,7 @@
 .hover\:bg-red-800:hover{--tw-bg-opacity:1;background-color:rgb(153 27 27/var(--tw-bg-opacity,1))}
 .stat-grid{display:grid;grid-template-columns:repeat(var(--cols-m,4),minmax(0,1fr))}.stat-label{overflow-wrap:anywhere;hyphens:manual}
 .photo-tile{aspect-ratio:3/4}
+.hover\:border-stone-900:hover{--tw-border-opacity:1;border-color:rgb(28 25 23/var(--tw-border-opacity,1))}
 @media (min-width:640px){.sm\:mb-0{margin-bottom:0}.sm\:mt-0{margin-top:0}.sm\:flex{display:flex}.sm\:max-w-lg{max-width:32rem}.sm\:max-w-md{max-width:28rem}.sm\:items-center{align-items:center}.sm\:justify-center{justify-content:center}.sm\:rounded-lg{border-radius:.5rem}.sm\:p-4{padding:1rem}}
 /* --- classes used by the app that the original build did not compile --- */
 .group{}
@@ -1257,8 +1259,8 @@ function pastDayLabel(iso) {
   const n = daysBetween(iso, TODAY());
   if (n <= 0) return 'today';
   if (n === 1) return 'yesterday';
-  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'long' });
-  return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', { weekday: 'long' });
+  return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', { day: 'numeric', month: 'short' });
 }
 
 function activityRank(person) {
@@ -1333,13 +1335,14 @@ function friendlyDay(iso) {
   const n = daysBetween(TODAY(), iso);
   if (n === 0) return 'Today';
   if (n === 1) return 'Tomorrow';
-  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'long' });
-  return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', { weekday: 'long' });
+  return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', { weekday: 'short', day: 'numeric', month: 'short' });
 }
 
 function dateLabelsForPerson(person) {
   const map = {};
-  const eligible = (person.dates || []).filter(d => d.status === 'Completed' || d.status === 'Upcoming');
+  // A past date still marked Upcoming hasn't been confirmed, so it doesn't take a number yet.
+  const eligible = (person.dates || []).filter(d => d.status === 'Completed' || (d.status === 'Upcoming' && d.date >= TODAY()));
   eligible.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   eligible.forEach((d, i) => { map[d.id] = ordinal(i + 1) + ' date'; });
   return map;
@@ -1458,9 +1461,10 @@ For each day return:
   · a boundary she set, or a clear change in her interest — she started initiating, went quiet, cooled, warmed up.
   Leave out: small talk, compliments, flirting, logistics already settled, things YOU said unless they are a promise you made, and ANYTHING already listed under "Already remembered" — even reworded.
 - "followUp": string or null — one thing worth asking or doing next because of this day ("Ask how the interview went on Thursday"). Null unless there is something real.
+- "resolved": array — any items from "Open follow-ups" below that THIS day's notes show were done or have become moot (the second date got booked, he asked about the interview). Copy each one exactly as given. Empty if none.
 
 Respond with ONLY a JSON object, no other text:
-{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null}]}
+{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null, "resolved": [string]}]}
 Return every date you were given, in the same order. Work only from the notes given. Do not invent anything.`;
 
 function dayNotesForCondense(day) {
@@ -1486,6 +1490,16 @@ function condenseDayLocally(day) {
   return { ...day, headline: sentence, highlights, followUp: day.followUp || '', condensed: 'local' };
 }
 
+// Follow-ups not yet done, newest first. Older than a month is history, not a to-do.
+const FOLLOW_UP_WINDOW_DAYS = 30;
+function openFollowUps(person) {
+  return (person.conversationDays || [])
+    .filter(d => d && d.followUp && !d.followUpDone && d.date && daysBetween(d.date, TODAY()) <= FOLLOW_UP_WINDOW_DAYS)
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .slice(0, 5)
+    .map(d => ({ date: d.date, text: d.followUp }));
+}
+
 function dayNeedsCondense(day) {
   if (!day || day.condensed === 'model') return false;
   return !!((day.points || []).length || (day.facts || []).length || (day.sheShared || []).length || (day.summaries || []).length > 0 || day.summary);
@@ -1506,8 +1520,12 @@ async function condenseDays(days, dates, personName, onProgress) {
       if (d.date >= chunk[0].date) return;
       (byDate.get(d.date).highlights || []).forEach(h => known.push(h));
     });
+    // Follow-ups still open from earlier days, so a later day can close them.
+    const open = all.filter(d => d.date < chunk[0].date && byDate.get(d.date).followUp && !byDate.get(d.date).followUpDone)
+      .map(d => byDate.get(d.date).followUp);
     const text = 'Conversation with ' + (personName || 'her') + '.\n\n'
       + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '')
+      + (open.length ? 'Open follow-ups:\n' + open.slice(-10).map(k => '- ' + k).join('\n') + '\n\n' : '')
       + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n')
       + '\n\n' + DAY_CONDENSE_PROMPT;
     const res = await callVision([{ type: 'text', text }], 2500);
@@ -1521,6 +1539,17 @@ async function condenseDays(days, dates, personName, onProgress) {
         .slice(0, CONDENSE_MAX_HIGHLIGHTS);
       const headline = String(r.summary || '').trim() || condenseDayLocally(d).headline;
       byDate.set(d.date, { ...byDate.get(d.date), headline, highlights, followUp: String(r.followUp || '').trim(), condensed: 'model' });
+      // Close earlier follow-ups this day settled. Matched on the exact text
+      // given, so an invented item can't close anything.
+      const settled = new Set((Array.isArray(r.resolved) ? r.resolved : []).map(x => normaliseMsg(String(x || ''))));
+      if (settled.size) {
+        all.forEach(e => {
+          const cur = byDate.get(e.date);
+          if (e.date < d.date && cur.followUp && !cur.followUpDone && settled.has(normaliseMsg(cur.followUp))) {
+            byDate.set(e.date, { ...cur, followUpDone: true, followUpClosedBy: d.date });
+          }
+        });
+      }
     });
   }
   return all.map(d => byDate.get(d.date));
@@ -5145,7 +5174,7 @@ function StatusPanel({ read, busy, error, onRefresh, onOpenSettings, myRead, per
     <div className="bg-white border border-stone-200 rounded-lg p-4 mb-4">
       <div className="flex items-start justify-between gap-3 mb-2">
         <div className="min-w-0">
-          <h3 className="text-sm font-semibold text-stone-700">Where this stands</h3>
+          <h3 className="text-sm font-semibold text-stone-700">Coach's read</h3>
           {read && read.generatedAt && (
             <p className={`text-[11px] mt-0.5 ${stale ? 'text-amber-700 font-medium' : 'text-stone-400'}`}>
               {stale
@@ -5756,12 +5785,23 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.8.0';
+const APP_VERSION = '3.9.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '3.9.0', date: '2026-12-05', changes: [
+      ['changed', 'Her page is reordered: Next up, then the Timeline, then the coach\'s read, Ask the coaches and your side. Stage history follows, with Profile and Photos folded away at the bottom'],
+      ['added', 'Next up: the next date with Add to calendar, any past date waiting for "Did it happen?", and the open follow-ups from her chats, each with a box to tick off. With nothing pending it shows when you last spoke and offers to plan a date'],
+      ['added', 'Follow-ups close themselves when a later chat shows they were done (the second date got booked, you asked about the interview)'],
+      ['changed', 'Date history is now part of the Timeline: each date card shows its number (1st date, 2nd date), the venues, your written account, and can be edited or deleted there. Add chat, Add date and Write up sit in one row at the top of the Timeline'],
+      ['changed', '"Where this stands" is now "Coach\'s read" and "Where you stand" is now "Your side", so the two are not confused'],
+      ['fixed', 'The header showed the date count twice ("One date" and "1 date"), date cards said "1st date" twice, and several dates appeared as 2026-11-08. Dates are written one way everywhere now'],
+      ['fixed', 'A past date nobody had confirmed took a number, so the next date could be called the 3rd when it was the 2nd. It also showed as "booked"; it now asks whether it happened'],
+    ],
+  },
   {
     version: '3.8.0', date: '2026-12-02', changes: [
       ['changed', 'Each chat day is now one sentence and at most three things worth remembering, plus a follow-up when there is one. A long chat used to leave a separate summary and note list for every section it was read in, all stacked up'],
@@ -6336,7 +6376,7 @@ function ChangelogModal({ onClose, sinceVersion }) {
             <div key={entry.version}>
               <div className="flex items-baseline gap-2 mb-1.5">
                 <span className="text-sm font-semibold text-stone-900">{entry.version}</span>
-                <span className="text-xs text-stone-400">{entry.date}</span>
+                <span className="text-xs text-stone-400">{formatShortDate(entry.date)}</span>
                 {entry.version === APP_VERSION && (
                   <span className="text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5">current</span>
                 )}
@@ -7491,6 +7531,22 @@ function RelationshipTracker() {
     return record.id;
   }
 
+  async function markFollowUpDone(date) {
+    if (!selected) return;
+    const days = (selected.conversationDays || []).map(d => d.date === date ? { ...d, followUpDone: true } : d);
+    await persist(peopleRef.current.map(p => p.id === selected.id ? { ...p, conversationDays: days } : p));
+  }
+
+  function askDeleteDate(d) {
+    askConfirm({
+      title: 'Delete this date?',
+      body: (d.date ? formatDayLabel(d.date) : 'This date') + (d.location ? ' at ' + d.location : '') + ' will be removed.',
+      detail: (d.notes || '').trim() ? 'Your write-up of it goes too, and nothing else records what happened.' : 'There is no undo.',
+      confirmLabel: 'Delete date',
+      run: () => removeDate(d.id),
+    });
+  }
+
   // A chat filed on the wrong day (screenshot taken one day, imported the next)
   // moves as a whole: its summary, facts and lines go to the right day, and
   // "last contact" follows.
@@ -7758,9 +7814,12 @@ function RelationshipTracker() {
                           {fmt(start)} – {end ? fmt(end) : 'now'}
                         </span>
                         {span !== null && <span className="text-stone-500">· {formatSpanDetailed(selected)}</span>}
-                        <span className="text-[10px] uppercase tracking-wide bg-stone-100 text-stone-700 rounded-full px-2 py-0.5">
-                          {classifyRelationship(selected)}
-                        </span>
+                        {/* The type only when it says more than the date count beside it. */}
+                        {!['One date', 'Few dates', 'Talking only'].includes(classifyRelationship(selected)) && (
+                          <span className="text-[10px] uppercase tracking-wide bg-stone-100 text-stone-700 rounded-full px-2 py-0.5">
+                            {classifyRelationship(selected)}
+                          </span>
+                        )}
                         {(() => {
                           const met = completedDateCount(selected);
                           return (
@@ -7780,13 +7839,21 @@ function RelationshipTracker() {
                     );
                   })()}
                   {originSummary(selected) && (
-                    <div className="flex items-center gap-1.5"><MessageCircle className="w-3.5 h-3.5" /> {originSummary(selected)}</div>
+                    <div className="flex items-center gap-1.5" data-origin-line>
+                      <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{(() => {
+                        // "Matched on Hinge, 11 Nov 2026 · she liked you first"
+                        const parts = originSummary(selected).split(' · ');
+                        if (selected.dateMet) parts[0] += ', ' + formatShortDate(selected.dateMet);
+                        return parts.join(' · ');
+                      })()}</span>
+                    </div>
                   )}
                   {selected.origin && selected.origin.opener && (
                     <div className="text-xs text-stone-500 italic">“{selected.origin.opener}”</div>
                   )}
-                  {selected.dateMet && (
-                    <div className="flex items-center gap-1.5"><Calendar className="w-3.5 h-3.5" /> Matched {selected.dateMet}</div>
+                  {selected.dateMet && !originSummary(selected) && (
+                    <div className="flex items-center gap-1.5"><Calendar className="w-3.5 h-3.5" /> Started {formatShortDate(selected.dateMet)}</div>
                   )}
                   {selected.phone && (
                     <div className="flex items-center gap-1.5"><Phone className="w-3.5 h-3.5" /> {selected.phone}</div>
@@ -7801,7 +7868,7 @@ function RelationshipTracker() {
                 {selected.stage === 'Ended' && (
                   <div className="mt-2 text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2">
                     <div className="flex items-center gap-1.5 font-medium text-stone-800"><Flag className="w-3.5 h-3.5" /> {selected.endReason || 'Ended'}</div>
-                    {selected.endDate && <div>Ended {selected.endDate}</div>}
+                    {selected.endDate && <div>Ended {formatShortDate(selected.endDate)}</div>}
                   </div>
                 )}
                 </div>
@@ -7832,73 +7899,15 @@ function RelationshipTracker() {
             </div>
           </div>
 
-          <RelationshipTimeline person={selected} />
-
-          {selected.stage !== 'Ended' && (() => {
-            const quiet = daysQuiet(selected);
-            const next = (selected.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY())
-              .sort((a, b) => a.date.localeCompare(b.date))[0];
-            return (
-              <div className="space-y-2 mb-4">
-                {next ? (
-                  <div className="bg-white border border-emerald-200 rounded-lg p-3">
-                    <div className="text-sm text-emerald-800 font-medium">
-                      Next date {formatDayLabel(next.date)}{next.time ? ' at ' + next.time : ''}
-                    </div>
-                    <div className="text-sm text-stone-600 mt-0.5">{next.location || 'Venue to be decided'}</div>
-                    <button onClick={() => addDateToCalendar(next, 'google')}
-                      className="mt-2 flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100">
-                      <Calendar className="w-3.5 h-3.5" /> Add to calendar
-                    </button>
-                  </div>
-                ) : (
-                  <div className="bg-white border border-stone-200 rounded-lg p-3">
-                    {quiet === null ? (
-                      <span className="text-sm text-stone-500">No activity logged yet.</span>
-                    ) : (
-                      <span className={`text-sm ${quiet >= 21 ? 'text-red-700' : quiet >= 7 ? 'text-amber-700' : 'text-stone-600'}`}>
-                        Last activity {formatGap(quiet)} ago.
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                <div className="bg-white border border-stone-200 rounded-lg p-3">
-                  <p className="text-xs text-stone-500">
-                    Spoke by phone, or saw her, with no chat to import?
-                  </p>
-                  <button onClick={() => setContactNote({})}
-                    className="mt-2 flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100">
-                    <Pencil className="w-3.5 h-3.5" /> Write it up
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-
-          <StatusPanel
-            read={selected.coachRead || null}
-            busy={coachBusy}
-            error={coachError}
-            onRefresh={refreshCoachRead}
-            onOpenSettings={() => setShowSettings(true)}
-            myRead={selected.myRead}
+          {/* Order: what needs doing, what happened, what it means, then reference.
+              The record you add to most sits right under what is pending. */}
+          <NextUpCard
             person={selected}
-          />
-
-          <CoachChat
-            person={selected}
-            messages={selected.coachChat || []}
-            busy={chatBusy}
-            error={chatError}
-            onAsk={askCoachQuestion}
-            onClear={() => askConfirm({
-              title: 'Clear this conversation?',
-              body: 'Everything you have asked the coaches about ' + selected.name + ' is removed.',
-              detail: 'Her record, dates and messages are untouched.',
-              confirmLabel: 'Clear it',
-              run: clearCoachChat,
-            })}
+            onEditDate={startEditDate}
+            onCalendar={(d) => addDateToCalendar(d, 'google')}
+            onResolvePast={resolvePastDate}
+            onFollowUpDone={markFollowUpDone}
+            onAddDate={startAddDate}
           />
 
           {pendingSuggestions.length > 0 && (
@@ -7907,126 +7916,6 @@ function RelationshipTracker() {
               onAccept={acceptDateSuggestion}
               onDismiss={dismissDateSuggestion}
             />
-          )}
-
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-stone-700">Date history</h3>
-            <button onClick={startAddDate} className="flex items-center gap-1.5 bg-stone-900 text-white px-3 py-1.5 rounded-md text-sm font-medium hover:bg-stone-800">
-              <Plus className="w-3.5 h-3.5" /> Add date
-            </button>
-          </div>
-
-          {sortedDates.length === 0 && (
-            <p className="text-sm text-stone-500 py-6 text-center">No dates logged yet — still talking stage.</p>
-          )}
-
-          <div className="space-y-3">
-            {sortedDates.map(d => {
-              const isCancelled = d.status === 'Cancelled';
-              const isNoShow = d.status === 'No show';
-              const isUpcoming = d.status === 'Upcoming';
-              const live = liveDateState(d);
-              const badgeLabel = live.label || (labels[d.id] || '—');
-              const avgD = overallAvg(d);
-              return (
-                <div key={d.id} className={`bg-white border border-stone-200 rounded-lg p-4 ${isCancelled || isNoShow ? 'opacity-70' : ''}`}>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className={`flex items-center gap-1 text-[10px] uppercase tracking-wide px-2 py-0.5 rounded-full ${
-                          live.tone || 'bg-stone-100 text-stone-600'
-                        }`}>
-                          {isCancelled && <Ban className="w-2.5 h-2.5" />}
-                          {isNoShow && <UserX className="w-2.5 h-2.5" />}
-                          {badgeLabel}
-                        </span>
-                        {live.key === 'completed' && labels[d.id] && (
-                          <span className="text-[10px] uppercase tracking-wide px-2 py-0.5 rounded-full bg-stone-100 text-stone-600">
-                            {labels[d.id]}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 flex items-center gap-1 text-sm text-stone-600">
-                        <MapPin className="w-3.5 h-3.5 shrink-0" /><span>{d.location}</span>
-                      </div>
-                      {d.date && (
-                        <div className="mt-0.5 flex items-center gap-1 text-sm text-stone-600">
-                          <Calendar className="w-3.5 h-3.5 shrink-0" /><span>{d.date}</span>
-                        </div>
-                      )}
-                      {d.venues && <p className="mt-2 text-sm text-stone-800">{d.venues}</p>}
-                      {d.notes && <p className="mt-1 text-sm text-stone-500">{d.notes}</p>}
-                      {avgD !== null && (
-                        <div className="mt-2 flex items-center gap-1.5 text-sm font-semibold text-amber-600">
-                          <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" /> {avgD.toFixed(1)}
-                        </div>
-                      )}
-                      {d.outcome && <p className="mt-1 text-xs text-stone-600">{d.outcome}</p>}
-                    </div>
-                    <div className="flex flex-col gap-1 shrink-0">
-                      <button onClick={() => startEditDate(d)} className="p-1.5 text-stone-500 hover:text-stone-900 rounded focus:outline-none focus:ring-2 focus:ring-stone-900">
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => askConfirm({
-                        title: 'Delete this date?',
-                        body: (d.date ? formatDayLabel(d.date) : 'This date') + (d.location ? ' at ' + d.location : '') + ' will be removed.',
-                        detail: (d.notes || '').trim() ? 'Your write-up of it goes too, and nothing else records what happened.' : 'There is no undo.',
-                        confirmLabel: 'Delete date',
-                        run: () => removeDate(d.id),
-                      })} className="p-1.5 text-stone-500 hover:text-red-700 rounded focus:outline-none focus:ring-2 focus:ring-stone-900">
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <MyReadCard
-            myRead={selected.myRead}
-            coachRead={selected.coachRead}
-            onEdit={() => setShowMyRead(true)}
-          />
-
-          <ProfileCard
-            profile={selected.profile || emptyProfile()}
-            onEdit={() => setShowProfileEdit(true)}
-            onImport={() => { setProfileImportTarget(selected.id); setShowProfileImport(true); }}
-          />
-
-          <PhotosSection
-            photos={selected.photos || []}
-            onView={setLightbox}
-            profilePhotoId={selected.profilePhotoId}
-            onAddFiles={addPhotosToSelected}
-            onCrop={(ph) => setCropping(ph)}
-            onDelete={(id) => askConfirm({
-              title: 'Delete this photo?',
-              body: 'It is removed from her record on every device once this syncs.',
-              confirmLabel: 'Delete photo',
-              run: () => deletePhoto(id),
-            })}
-            onSetProfile={setProfilePhoto}
-          />
-
-          {unresolvedDates(selected).length > 0 && (
-            <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 mb-4">
-              <p className="text-sm text-amber-900 font-medium mb-2">Did this happen?</p>
-              {unresolvedDates(selected).map(d => (
-                <div key={d.id} className="flex items-center justify-between gap-2 mb-1.5 last:mb-0">
-                  <span className="text-sm text-amber-900 min-w-0 truncate">
-                    {formatDayLabel(d.date)} — {d.location || 'venue not recorded'}
-                  </span>
-                  <div className="flex gap-1.5 shrink-0">
-                    <button onClick={() => resolvePastDate(d, 'Completed')}
-                      className="text-xs bg-stone-900 text-white rounded px-2 py-1">Yes, write it up</button>
-                    <button onClick={() => resolvePastDate(d, 'Cancelled')}
-                      className="text-xs border border-amber-300 text-amber-900 rounded px-2 py-1">No</button>
-                  </div>
-                </div>
-              ))}
-            </div>
           )}
 
           <ConversationSection
@@ -8057,7 +7946,68 @@ function RelationshipTracker() {
             needsSummary={(selected.conversationDays || []).filter(dayNeedsCondense).length}
             onSummarise={tidyChatDays}
             personName={selected.name}
+            onAddDate={startAddDate}
+            onDeleteDate={askDeleteDate}
+            dateLabels={labels}
           />
+
+          <StatusPanel
+            read={selected.coachRead || null}
+            busy={coachBusy}
+            error={coachError}
+            onRefresh={refreshCoachRead}
+            onOpenSettings={() => setShowSettings(true)}
+            myRead={selected.myRead}
+            person={selected}
+          />
+
+          <CoachChat
+            person={selected}
+            messages={selected.coachChat || []}
+            busy={chatBusy}
+            error={chatError}
+            onAsk={askCoachQuestion}
+            onClear={() => askConfirm({
+              title: 'Clear this conversation?',
+              body: 'Everything you have asked the coaches about ' + selected.name + ' is removed.',
+              detail: 'Her record, dates and messages are untouched.',
+              confirmLabel: 'Clear it',
+              run: clearCoachChat,
+            })}
+          />
+
+          <MyReadCard
+            myRead={selected.myRead}
+            coachRead={selected.coachRead}
+            onEdit={() => setShowMyRead(true)}
+          />
+
+          <RelationshipTimeline person={selected} />
+
+          <Fold title="Profile" testId="profile" summary={(() => { const n = PROFILE_FIELDS.filter(([k]) => (selected.profile || {})[k]).length; return n ? n + ' detail' + (n === 1 ? '' : 's') : 'Nothing recorded'; })()}>
+            <ProfileCard
+              profile={selected.profile || emptyProfile()}
+              onEdit={() => setShowProfileEdit(true)}
+              onImport={() => { setProfileImportTarget(selected.id); setShowProfileImport(true); }}
+            />
+          </Fold>
+
+          <Fold title="Photos" testId="photos" summary={(selected.photos || []).length ? (selected.photos || []).length + ' saved' : 'None saved'}>
+            <PhotosSection
+              photos={selected.photos || []}
+              onView={setLightbox}
+              profilePhotoId={selected.profilePhotoId}
+              onAddFiles={addPhotosToSelected}
+              onCrop={(ph) => setCropping(ph)}
+              onDelete={(id) => askConfirm({
+                title: 'Delete this photo?',
+                body: 'It is removed from her record on every device once this syncs.',
+                confirmLabel: 'Delete photo',
+                run: () => deletePhoto(id),
+              })}
+              onSetProfile={setProfilePhoto}
+            />
+          </Fold>
 
         </div>
 
@@ -8327,7 +8277,7 @@ function RelationshipTracker() {
                     </div>
                     <div className="mt-1 text-sm text-stone-600 flex flex-wrap gap-x-3 gap-y-0.5">
                       {p.meetingChannel && <span className="flex items-center gap-1"><MessageCircle className="w-3.5 h-3.5" />{p.meetingChannel}</span>}
-                      {p.dateMet && <span className="flex items-center gap-1"><Calendar className="w-3.5 h-3.5" />Matched {p.dateMet}</span>}
+                      {p.dateMet && <span className="flex items-center gap-1"><Calendar className="w-3.5 h-3.5" />{formatShortDate(p.dateMet)}</span>}
                     </div>
                     <div className="mt-1 flex items-center gap-3 text-sm">
                       <span className="text-stone-500">
@@ -9065,7 +9015,7 @@ function MyReadCard({ myRead: raw, coachRead, onEdit }) {
   return (
     <div className="bg-white border border-stone-200 rounded-lg p-4 mb-4">
       <div className="flex items-center justify-between mb-2">
-        <h3 className="text-sm font-semibold text-stone-700">Where you stand</h3>
+        <h3 className="text-sm font-semibold text-stone-700">Your side</h3>
         <button onClick={onEdit} className="flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100">
           <Pencil className="w-3.5 h-3.5" /> {empty ? 'Set it' : 'Edit'}
         </button>
@@ -9963,6 +9913,12 @@ function PhotosSection({ photos, profilePhotoId, onAddFiles, onDelete, onSetProf
 
 // The record always shows the real date. "Today" is meaningless once you read it
 // back next month.
+// For facts that are dates rather than events: "Matched 8 Nov 2026".
+function formatShortDate(iso) {
+  if (!iso) return '';
+  return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
 function formatDayLabel(iso) {
   if (!iso) return 'Undated';
   return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', {
@@ -10000,7 +9956,7 @@ function readPercent(progress) {
 // How many timeline entries the person page shows before "Show earlier".
 const TIMELINE_RECENT = 5;
 
-function ConversationSection({ chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes, onMoveDay, personName }) {
+function ConversationSection({ chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes, onMoveDay, personName, onAddDate, onDeleteDate, dateLabels }) {
   const allItems = chronology || [];
   const [busy, setBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -10040,20 +9996,26 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
   return (
     <div {...intake.handlers}
       className={`bg-white border rounded-lg p-4 mb-4 ${intake.dragging ? 'border-stone-900 bg-stone-50' : 'border-stone-200'}`}>
-      <div className="flex items-center justify-between mb-3">
-        <h3 className="text-sm font-semibold text-stone-700">
-          Timeline{intake.dragging ? ' — drop to read it' : ''}
-        </h3>
-        <div className="flex gap-1.5">
-          <button onClick={onAddContact}
-            className="flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100">
-            <Pencil className="w-3.5 h-3.5" /> Write it up
+      <h3 className="text-sm font-semibold text-stone-700 mb-2">
+        Timeline{intake.dragging ? ' — drop to read it' : ''}
+      </h3>
+      {/* Everything that happens with her goes in here: a chat, a date, or a
+          call or meeting written up. One row, the same three every time. */}
+      <div className="grid grid-cols-3 gap-1.5 mb-3" data-timeline-actions>
+        <button onClick={() => inputRef.current && inputRef.current.click()} disabled={busy}
+          className="flex items-center justify-center gap-1.5 text-sm font-medium text-white bg-stone-900 rounded-md px-2 py-1.5 hover:bg-stone-800 disabled:opacity-60">
+          <Camera className="w-3.5 h-3.5" /> {busy ? 'Reading…' : 'Add chat'}
+        </button>
+        {onAddDate && (
+          <button onClick={onAddDate}
+            className="flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100">
+            <Plus className="w-3.5 h-3.5" /> Add date
           </button>
-          <button onClick={() => inputRef.current && inputRef.current.click()} disabled={busy}
-            className="flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100 disabled:opacity-60">
-            <Camera className="w-3.5 h-3.5" /> {busy ? 'Reading…' : 'Add chat'}
-          </button>
-        </div>
+        )}
+        <button onClick={onAddContact}
+          className="flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100">
+          <Pencil className="w-3.5 h-3.5" /> Write up
+        </button>
       </div>
       <input ref={inputRef} type="file" accept="image/*" multiple className="hidden" onChange={handleFiles} />
 
@@ -10098,7 +10060,7 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
       )}
 
       {allItems.length === 0 ? (
-        <p className="text-sm text-stone-500">Nothing logged yet.</p>
+        <p className="text-sm text-stone-500">Nothing logged yet. Add a chat screenshot, a date, or write up a call.</p>
       ) : (
         <div className="space-y-2">
           {hidden > 0 && (
@@ -10129,6 +10091,8 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
                     entry={item.entry}
                     isLatest={isLatest}
                     onEdit={() => onEditDate(item.entry)}
+                    onDelete={onDeleteDate ? () => onDeleteDate(item.entry) : null}
+                    ordinalLabel={(dateLabels || {})[item.entry.id] || ''}
                     coachNote={(dateNotes || {})[item.entry.date] || ''}
                   />
                 ) : (
@@ -10374,7 +10338,94 @@ function ContactNoteModal({ initial, onCancel, onSave, people }) {
   );
 }
 
-function DateTimelineCard({ entry, isLatest, onEdit, coachNote }) {
+// What needs doing with her, in one place at the top of her page: the next
+// date, past dates still waiting for an answer, and follow-ups from the chat.
+// Each is a tap to act on; nothing here is information for its own sake.
+function NextUpCard({ person, onEditDate, onCalendar, onResolvePast, onFollowUpDone, onAddDate }) {
+  const upcoming = (person.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY())
+    .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
+  const unresolved = unresolvedDates(person);
+  const follow = openFollowUps(person);
+  const quiet = daysQuiet(person);
+  const labels = dateLabelsForPerson(person);
+  const nothing = !upcoming.length && !unresolved.length && !follow.length;
+  return (
+    <div className="bg-white border border-stone-200 rounded-lg p-3 mb-4" data-next-up>
+      <h3 className="text-sm font-semibold text-stone-700 mb-2">Next up</h3>
+
+      {upcoming.map(d => (
+        <div key={d.id} className="border border-emerald-200 bg-emerald-50 rounded-md p-2.5 mb-2" data-next-date>
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-emerald-800">
+                {labels[d.id] ? labels[d.id].charAt(0).toUpperCase() + labels[d.id].slice(1) + ' · ' : ''}{formatDayLabel(d.date)}{d.time ? ' at ' + d.time : ''}
+              </div>
+              <div className="text-sm text-stone-700">{d.location || 'Venue to be decided'}</div>
+            </div>
+            <button onClick={() => onEditDate(d)} className="text-xs text-stone-500 hover:text-stone-900 shrink-0">Edit</button>
+          </div>
+          <button onClick={() => onCalendar(d)}
+            className="mt-2 flex items-center gap-1.5 text-xs font-medium text-stone-700 border border-stone-300 bg-white rounded-md px-2 py-1 hover:bg-stone-100">
+            <Calendar className="w-3.5 h-3.5" /> Add to calendar
+          </button>
+        </div>
+      ))}
+
+      {unresolved.map(d => (
+        <div key={d.id} className="border border-amber-200 bg-amber-50 rounded-md p-2.5 mb-2" data-unresolved>
+          <p className="text-sm text-amber-900">Did your date on {formatDayLabel(d.date)}{d.location ? ' at ' + d.location : ''} happen?</p>
+          <div className="flex gap-1.5 mt-1.5">
+            <button onClick={() => onResolvePast(d, 'Completed')} className="text-xs bg-stone-900 text-white rounded px-2 py-1">Yes, write it up</button>
+            <button onClick={() => onResolvePast(d, 'Cancelled')} className="text-xs border border-amber-300 text-amber-900 rounded px-2 py-1">No</button>
+          </div>
+        </div>
+      ))}
+
+      {follow.length > 0 && (
+        <ul className="space-y-1.5 mb-1" data-follow-ups>
+          {follow.map(f => (
+            <li key={f.date} className="flex items-start gap-2">
+              <button onClick={() => onFollowUpDone(f.date)} aria-label={'Done: ' + f.text}
+                className="mt-0.5 w-4 h-4 shrink-0 rounded border border-stone-400 hover:border-stone-900 hover:bg-stone-100" />
+              <span className="text-sm text-stone-800 min-w-0">
+                {f.text}
+                <span className="text-xs text-stone-400"> · from {pastDayLabel(f.date)}</span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {nothing && (
+        <div className="flex items-center justify-between gap-2">
+          <span className={`text-sm ${quiet === null ? 'text-stone-500' : quiet >= 21 ? 'text-red-700' : quiet >= 7 ? 'text-amber-700' : 'text-stone-600'}`}>
+            {quiet === null ? 'Nothing logged yet.' : 'Nothing pending. Last contact ' + pastDayLabel(shiftDate(TODAY(), -quiet)) + '.'}
+          </span>
+          {person.stage !== 'Ended' && (
+            <button onClick={onAddDate} className="text-xs font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0">Plan a date</button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// A section folded to one line until opened — for things looked at now and then.
+function Fold({ title, summary, children, testId }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="mb-4" data-fold={testId}>
+      <button onClick={() => setOpen(v => !v)} aria-expanded={open}
+        className="w-full flex items-center justify-between bg-white border border-stone-200 rounded-lg px-3 py-2.5 hover:bg-stone-50">
+        <span className="text-sm font-semibold text-stone-700">{title}</span>
+        <span className="text-xs text-stone-500">{summary}{summary ? ' · ' : ''}{open ? 'Hide' : 'Show'}</span>
+      </button>
+      {open && <div className="mt-2">{children}</div>}
+    </div>
+  );
+}
+
+function DateTimelineCard({ entry, isLatest, onEdit, onDelete, coachNote, ordinalLabel }) {
   const avg = overallAvg(entry);
   const written = (entry.notes || '').trim();
   // A meeting that never happened belongs on the timeline as evidence, but it
@@ -10387,17 +10438,22 @@ function DateTimelineCard({ entry, isLatest, onEdit, coachNote }) {
       <div className="flex items-center justify-between gap-2 mb-1">
         <span className={`text-xs font-semibold flex items-center gap-1.5 ${happened ? 'text-stone-900' : 'text-stone-500'}`}>
           <MapPin className="w-3.5 h-3.5" />
-          {formatDayLabel(entry.date)}{entry.time ? ' at ' + entry.time : ''} · {entry.status === 'Completed' ? 'met in person'
+          {formatDayLabel(entry.date)}{entry.time ? ' at ' + entry.time : ''} · {entry.status === 'Completed' ? 'date'
             : entry.status === 'Proposed' ? 'suggested, never happened'
-            : entry.status === 'Upcoming' ? 'booked'
+            : entry.status === 'Upcoming' ? (entry.date < TODAY() ? 'did it happen?' : 'booked')
             : entry.status.toLowerCase()}
         </span>
-        <button onClick={onEdit} className="text-xs text-stone-500 hover:text-stone-900 shrink-0">Edit</button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button onClick={onEdit} className="text-xs text-stone-500 hover:text-stone-900">Edit</button>
+          {onDelete && <button onClick={onDelete} aria-label="Delete date" className="p-0.5 text-stone-300 hover:text-red-700"><Trash2 className="w-3.5 h-3.5" /></button>}
+        </div>
       </div>
 
       <p className={`text-sm font-medium ${happened ? 'text-stone-800' : 'text-stone-500'}`}>
+        {happened && ordinalLabel && <span className="text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5 mr-1.5 align-middle">{ordinalLabel}</span>}
         {entry.location || 'Venue not recorded'}
       </p>
+      {entry.venues && <p className="text-xs text-stone-600 mt-0.5">{entry.venues}</p>}
 
       {avg !== null && (
         <p className="text-xs text-stone-500 mt-0.5">
@@ -10413,6 +10469,7 @@ function DateTimelineCard({ entry, isLatest, onEdit, coachNote }) {
       <OutfitSummary outfit={entry.outfit} className="mt-1" />
       {entry.outcome && <p className="text-xs text-stone-600 mt-0.5">{entry.outcome}</p>}
 
+      {written && <p className="text-sm text-stone-600 mt-1.5 whitespace-pre-line">{written}</p>}
       {coachNote ? (
         <div className="mt-2 border-l-2 border-stone-900 pl-2.5">
           <div className="text-[10px] uppercase tracking-wide text-stone-400 mb-0.5">Coach's read</div>
@@ -10423,8 +10480,6 @@ function DateTimelineCard({ entry, isLatest, onEdit, coachNote }) {
           className="mt-2 w-full text-left text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-2">
           Nothing written about this one — and nothing else records it. Add your account.
         </button>
-      ) : entry.status === 'Completed' ? (
-        <p className="mt-2 text-xs text-stone-400">Written up — refresh the read for the coach's take on it.</p>
       ) : null}
     </div>
   );
@@ -12573,7 +12628,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-02 16:49 GMT';
+const BUILD_STAMP = '2026-12-05 15:49 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -13400,10 +13455,10 @@ function pastDayLabel(iso) {
   const n = daysBetween(iso, TODAY());
   if (n <= 0) return 'today';
   if (n === 1) return 'yesterday';
-  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, {
+  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', {
     weekday: 'long'
   });
-  return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, {
+  return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', {
     day: 'numeric',
     month: 'short'
   });
@@ -13481,10 +13536,10 @@ function friendlyDay(iso) {
   const n = daysBetween(TODAY(), iso);
   if (n === 0) return 'Today';
   if (n === 1) return 'Tomorrow';
-  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, {
+  if (n < 7) return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', {
     weekday: 'long'
   });
-  return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, {
+  return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', {
     weekday: 'short',
     day: 'numeric',
     month: 'short'
@@ -13492,7 +13547,8 @@ function friendlyDay(iso) {
 }
 function dateLabelsForPerson(person) {
   const map = {};
-  const eligible = (person.dates || []).filter(d => d.status === 'Completed' || d.status === 'Upcoming');
+  // A past date still marked Upcoming hasn't been confirmed, so it doesn't take a number yet.
+  const eligible = (person.dates || []).filter(d => d.status === 'Completed' || d.status === 'Upcoming' && d.date >= TODAY());
   eligible.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   eligible.forEach((d, i) => {
     map[d.id] = ordinal(i + 1) + ' date';
@@ -13665,9 +13721,10 @@ For each day return:
   · a boundary she set, or a clear change in her interest — she started initiating, went quiet, cooled, warmed up.
   Leave out: small talk, compliments, flirting, logistics already settled, things YOU said unless they are a promise you made, and ANYTHING already listed under "Already remembered" — even reworded.
 - "followUp": string or null — one thing worth asking or doing next because of this day ("Ask how the interview went on Thursday"). Null unless there is something real.
+- "resolved": array — any items from "Open follow-ups" below that THIS day's notes show were done or have become moot (the second date got booked, he asked about the interview). Copy each one exactly as given. Empty if none.
 
 Respond with ONLY a JSON object, no other text:
-{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null}]}
+{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null, "resolved": [string]}]}
 Return every date you were given, in the same order. Work only from the notes given. Do not invent anything.`;
 function dayNotesForCondense(day) {
   const lines = [];
@@ -13699,6 +13756,15 @@ function condenseDayLocally(day) {
     condensed: 'local'
   };
 }
+
+// Follow-ups not yet done, newest first. Older than a month is history, not a to-do.
+const FOLLOW_UP_WINDOW_DAYS = 30;
+function openFollowUps(person) {
+  return (person.conversationDays || []).filter(d => d && d.followUp && !d.followUpDone && d.date && daysBetween(d.date, TODAY()) <= FOLLOW_UP_WINDOW_DAYS).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5).map(d => ({
+    date: d.date,
+    text: d.followUp
+  }));
+}
 function dayNeedsCondense(day) {
   if (!day || day.condensed === 'model') return false;
   return !!((day.points || []).length || (day.facts || []).length || (day.sheShared || []).length || (day.summaries || []).length > 0 || day.summary);
@@ -13719,7 +13785,9 @@ async function condenseDays(days, dates, personName, onProgress) {
       if (d.date >= chunk[0].date) return;
       (byDate.get(d.date).highlights || []).forEach(h => known.push(h));
     });
-    const text = 'Conversation with ' + (personName || 'her') + '.\n\n' + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '') + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n') + '\n\n' + DAY_CONDENSE_PROMPT;
+    // Follow-ups still open from earlier days, so a later day can close them.
+    const open = all.filter(d => d.date < chunk[0].date && byDate.get(d.date).followUp && !byDate.get(d.date).followUpDone).map(d => byDate.get(d.date).followUp);
+    const text = 'Conversation with ' + (personName || 'her') + '.\n\n' + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '') + (open.length ? 'Open follow-ups:\n' + open.slice(-10).map(k => '- ' + k).join('\n') + '\n\n' : '') + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n') + '\n\n' + DAY_CONDENSE_PROMPT;
     const res = await callVision([{
       type: 'text',
       text
@@ -13746,6 +13814,21 @@ async function condenseDays(days, dates, personName, onProgress) {
         followUp: String(r.followUp || '').trim(),
         condensed: 'model'
       });
+      // Close earlier follow-ups this day settled. Matched on the exact text
+      // given, so an invented item can't close anything.
+      const settled = new Set((Array.isArray(r.resolved) ? r.resolved : []).map(x => normaliseMsg(String(x || ''))));
+      if (settled.size) {
+        all.forEach(e => {
+          const cur = byDate.get(e.date);
+          if (e.date < d.date && cur.followUp && !cur.followUpDone && settled.has(normaliseMsg(cur.followUp))) {
+            byDate.set(e.date, {
+              ...cur,
+              followUpDone: true,
+              followUpClosedBy: d.date
+            });
+          }
+        });
+      }
     });
   }
   return all.map(d => byDate.get(d.date));
@@ -17925,7 +18008,7 @@ function StatusPanel({
     className: "min-w-0"
   }, /*#__PURE__*/React.createElement("h3", {
     className: "text-sm font-semibold text-stone-700"
-  }, "Where this stands"), read && read.generatedAt && /*#__PURE__*/React.createElement("p", {
+  }, "Coach's read"), read && read.generatedAt && /*#__PURE__*/React.createElement("p", {
     className: `text-[11px] mt-0.5 ${stale ? 'text-amber-700 font-medium' : 'text-stone-400'}`
   }, stale ? 'Read ' + formatGap(age) + ' ago — there is newer activity since. Refresh for an up to date view.' : 'Read ' + formatGap(age) + ' ago, ' + formatReadStamp(read.generatedAt) + '.'), read && typeof read.interestLevel === 'number' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(InterestGauge, {
     value: read.interestLevel
@@ -18536,12 +18619,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.8.0';
+const APP_VERSION = '3.9.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '3.9.0',
+  date: '2026-12-05',
+  changes: [['changed', 'Her page is reordered: Next up, then the Timeline, then the coach\'s read, Ask the coaches and your side. Stage history follows, with Profile and Photos folded away at the bottom'], ['added', 'Next up: the next date with Add to calendar, any past date waiting for "Did it happen?", and the open follow-ups from her chats, each with a box to tick off. With nothing pending it shows when you last spoke and offers to plan a date'], ['added', 'Follow-ups close themselves when a later chat shows they were done (the second date got booked, you asked about the interview)'], ['changed', 'Date history is now part of the Timeline: each date card shows its number (1st date, 2nd date), the venues, your written account, and can be edited or deleted there. Add chat, Add date and Write up sit in one row at the top of the Timeline'], ['changed', '"Where this stands" is now "Coach\'s read" and "Where you stand" is now "Your side", so the two are not confused'], ['fixed', 'The header showed the date count twice ("One date" and "1 date"), date cards said "1st date" twice, and several dates appeared as 2026-11-08. Dates are written one way everywhere now'], ['fixed', 'A past date nobody had confirmed took a number, so the next date could be called the 3rd when it was the 2nd. It also showed as "booked"; it now asks whether it happened']]
+}, {
   version: '3.8.0',
   date: '2026-12-02',
   changes: [['changed', 'Each chat day is now one sentence and at most three things worth remembering, plus a follow-up when there is one. A long chat used to leave a separate summary and note list for every section it was read in, all stacked up'], ['changed', '"Worth remembering" is now picky: things you would want in your head before the next message or date — what she disclosed, people and dates in her life, plans and promises, preferences that shape a date, a boundary or a shift in interest. Nothing already remembered from an earlier day is repeated'], ['added', 'Full chat screen: every day newest first, with all the original notes, the message lines, deleting a line and "Wrong day?". Nothing was removed, only moved off the main page'], ['changed', 'The person page shows the latest five timeline entries, with "Show earlier" for the rest'], ['added', 'Tidy up: older long chat days can be condensed in one tap'], ['fixed', 'The home list said "Active saturday" for someone whose date is on Saturday: a booked date counted as activity. It now shows the last real contact, and nothing for a match with no contact yet']]
@@ -18896,7 +18983,7 @@ function ChangelogModal({
     className: "text-sm font-semibold text-stone-900"
   }, entry.version), /*#__PURE__*/React.createElement("span", {
     className: "text-xs text-stone-400"
-  }, entry.date), entry.version === APP_VERSION && /*#__PURE__*/React.createElement("span", {
+  }, formatShortDate(entry.date)), entry.version === APP_VERSION && /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5"
   }, "current")), /*#__PURE__*/React.createElement("ul", {
     className: "space-y-1"
@@ -20205,6 +20292,26 @@ function RelationshipTracker() {
     await persist([record, ...peopleRef.current]);
     return record.id;
   }
+  async function markFollowUpDone(date) {
+    if (!selected) return;
+    const days = (selected.conversationDays || []).map(d => d.date === date ? {
+      ...d,
+      followUpDone: true
+    } : d);
+    await persist(peopleRef.current.map(p => p.id === selected.id ? {
+      ...p,
+      conversationDays: days
+    } : p));
+  }
+  function askDeleteDate(d) {
+    askConfirm({
+      title: 'Delete this date?',
+      body: (d.date ? formatDayLabel(d.date) : 'This date') + (d.location ? ' at ' + d.location : '') + ' will be removed.',
+      detail: (d.notes || '').trim() ? 'Your write-up of it goes too, and nothing else records what happened.' : 'There is no undo.',
+      confirmLabel: 'Delete date',
+      run: () => removeDate(d.id)
+    });
+  }
 
   // A chat filed on the wrong day (screenshot taken one day, imported the next)
   // moves as a whole: its summary, facts and lines go to the right day, and
@@ -20506,7 +20613,7 @@ function RelationshipTracker() {
         className: "font-medium text-stone-800"
       }, fmt(start), " – ", end ? fmt(end) : 'now'), span !== null && /*#__PURE__*/React.createElement("span", {
         className: "text-stone-500"
-      }, "· ", formatSpanDetailed(selected)), /*#__PURE__*/React.createElement("span", {
+      }, "· ", formatSpanDetailed(selected)), !['One date', 'Few dates', 'Talking only'].includes(classifyRelationship(selected)) && /*#__PURE__*/React.createElement("span", {
         className: "text-[10px] uppercase tracking-wide bg-stone-100 text-stone-700 rounded-full px-2 py-0.5"
       }, classifyRelationship(selected)), (() => {
         const met = completedDateCount(selected);
@@ -20517,16 +20624,22 @@ function RelationshipTracker() {
         className: "text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5"
       }, closure.label));
     })(), originSummary(selected) && /*#__PURE__*/React.createElement("div", {
-      className: "flex items-center gap-1.5"
+      className: "flex items-center gap-1.5",
+      "data-origin-line": true
     }, /*#__PURE__*/React.createElement(MessageCircle, {
-      className: "w-3.5 h-3.5"
-    }), " ", originSummary(selected)), selected.origin && selected.origin.opener && /*#__PURE__*/React.createElement("div", {
+      className: "w-3.5 h-3.5 shrink-0"
+    }), /*#__PURE__*/React.createElement("span", null, (() => {
+      // "Matched on Hinge, 11 Nov 2026 · she liked you first"
+      const parts = originSummary(selected).split(' · ');
+      if (selected.dateMet) parts[0] += ', ' + formatShortDate(selected.dateMet);
+      return parts.join(' · ');
+    })())), selected.origin && selected.origin.opener && /*#__PURE__*/React.createElement("div", {
       className: "text-xs text-stone-500 italic"
-    }, "“", selected.origin.opener, "”"), selected.dateMet && /*#__PURE__*/React.createElement("div", {
+    }, "“", selected.origin.opener, "”"), selected.dateMet && !originSummary(selected) && /*#__PURE__*/React.createElement("div", {
       className: "flex items-center gap-1.5"
     }, /*#__PURE__*/React.createElement(Calendar, {
       className: "w-3.5 h-3.5"
-    }), " Matched ", selected.dateMet), selected.phone && /*#__PURE__*/React.createElement("div", {
+    }), " Started ", formatShortDate(selected.dateMet)), selected.phone && /*#__PURE__*/React.createElement("div", {
       className: "flex items-center gap-1.5"
     }, /*#__PURE__*/React.createElement(Phone, {
       className: "w-3.5 h-3.5"
@@ -20542,7 +20655,7 @@ function RelationshipTracker() {
       className: "flex items-center gap-1.5 font-medium text-stone-800"
     }, /*#__PURE__*/React.createElement(Flag, {
       className: "w-3.5 h-3.5"
-    }), " ", selected.endReason || 'Ended'), selected.endDate && /*#__PURE__*/React.createElement("div", null, "Ended ", selected.endDate)))), /*#__PURE__*/React.createElement("div", {
+    }), " ", selected.endReason || 'Ended'), selected.endDate && /*#__PURE__*/React.createElement("div", null, "Ended ", formatShortDate(selected.endDate))))), /*#__PURE__*/React.createElement("div", {
       className: "flex flex-col gap-1 shrink-0"
     }, /*#__PURE__*/React.createElement("button", {
       onClick: () => startEditPerson(selected),
@@ -20569,181 +20682,18 @@ function RelationshipTracker() {
       className: "p-1.5 text-stone-500 hover:text-red-700 rounded focus:outline-none focus:ring-2 focus:ring-stone-900"
     }, /*#__PURE__*/React.createElement(Trash2, {
       className: "w-4 h-4"
-    }))))), /*#__PURE__*/React.createElement(RelationshipTimeline, {
-      person: selected
-    }), selected.stage !== 'Ended' && (() => {
-      const quiet = daysQuiet(selected);
-      const next = (selected.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY()).sort((a, b) => a.date.localeCompare(b.date))[0];
-      return /*#__PURE__*/React.createElement("div", {
-        className: "space-y-2 mb-4"
-      }, next ? /*#__PURE__*/React.createElement("div", {
-        className: "bg-white border border-emerald-200 rounded-lg p-3"
-      }, /*#__PURE__*/React.createElement("div", {
-        className: "text-sm text-emerald-800 font-medium"
-      }, "Next date ", formatDayLabel(next.date), next.time ? ' at ' + next.time : ''), /*#__PURE__*/React.createElement("div", {
-        className: "text-sm text-stone-600 mt-0.5"
-      }, next.location || 'Venue to be decided'), /*#__PURE__*/React.createElement("button", {
-        onClick: () => addDateToCalendar(next, 'google'),
-        className: "mt-2 flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
-      }, /*#__PURE__*/React.createElement(Calendar, {
-        className: "w-3.5 h-3.5"
-      }), " Add to calendar")) : /*#__PURE__*/React.createElement("div", {
-        className: "bg-white border border-stone-200 rounded-lg p-3"
-      }, quiet === null ? /*#__PURE__*/React.createElement("span", {
-        className: "text-sm text-stone-500"
-      }, "No activity logged yet.") : /*#__PURE__*/React.createElement("span", {
-        className: `text-sm ${quiet >= 21 ? 'text-red-700' : quiet >= 7 ? 'text-amber-700' : 'text-stone-600'}`
-      }, "Last activity ", formatGap(quiet), " ago.")), /*#__PURE__*/React.createElement("div", {
-        className: "bg-white border border-stone-200 rounded-lg p-3"
-      }, /*#__PURE__*/React.createElement("p", {
-        className: "text-xs text-stone-500"
-      }, "Spoke by phone, or saw her, with no chat to import?"), /*#__PURE__*/React.createElement("button", {
-        onClick: () => setContactNote({}),
-        className: "mt-2 flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
-      }, /*#__PURE__*/React.createElement(Pencil, {
-        className: "w-3.5 h-3.5"
-      }), " Write it up")));
-    })(), /*#__PURE__*/React.createElement(StatusPanel, {
-      read: selected.coachRead || null,
-      busy: coachBusy,
-      error: coachError,
-      onRefresh: refreshCoachRead,
-      onOpenSettings: () => setShowSettings(true),
-      myRead: selected.myRead,
-      person: selected
-    }), /*#__PURE__*/React.createElement(CoachChat, {
+    }))))), /*#__PURE__*/React.createElement(NextUpCard, {
       person: selected,
-      messages: selected.coachChat || [],
-      busy: chatBusy,
-      error: chatError,
-      onAsk: askCoachQuestion,
-      onClear: () => askConfirm({
-        title: 'Clear this conversation?',
-        body: 'Everything you have asked the coaches about ' + selected.name + ' is removed.',
-        detail: 'Her record, dates and messages are untouched.',
-        confirmLabel: 'Clear it',
-        run: clearCoachChat
-      })
+      onEditDate: startEditDate,
+      onCalendar: d => addDateToCalendar(d, 'google'),
+      onResolvePast: resolvePastDate,
+      onFollowUpDone: markFollowUpDone,
+      onAddDate: startAddDate
     }), pendingSuggestions.length > 0 && /*#__PURE__*/React.createElement(DateSuggestions, {
       suggestions: pendingSuggestions,
       onAccept: acceptDateSuggestion,
       onDismiss: dismissDateSuggestion
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "flex items-center justify-between mb-3"
-    }, /*#__PURE__*/React.createElement("h3", {
-      className: "text-sm font-semibold text-stone-700"
-    }, "Date history"), /*#__PURE__*/React.createElement("button", {
-      onClick: startAddDate,
-      className: "flex items-center gap-1.5 bg-stone-900 text-white px-3 py-1.5 rounded-md text-sm font-medium hover:bg-stone-800"
-    }, /*#__PURE__*/React.createElement(Plus, {
-      className: "w-3.5 h-3.5"
-    }), " Add date")), sortedDates.length === 0 && /*#__PURE__*/React.createElement("p", {
-      className: "text-sm text-stone-500 py-6 text-center"
-    }, "No dates logged yet — still talking stage."), /*#__PURE__*/React.createElement("div", {
-      className: "space-y-3"
-    }, sortedDates.map(d => {
-      const isCancelled = d.status === 'Cancelled';
-      const isNoShow = d.status === 'No show';
-      const isUpcoming = d.status === 'Upcoming';
-      const live = liveDateState(d);
-      const badgeLabel = live.label || labels[d.id] || '—';
-      const avgD = overallAvg(d);
-      return /*#__PURE__*/React.createElement("div", {
-        key: d.id,
-        className: `bg-white border border-stone-200 rounded-lg p-4 ${isCancelled || isNoShow ? 'opacity-70' : ''}`
-      }, /*#__PURE__*/React.createElement("div", {
-        className: "flex items-start justify-between gap-3"
-      }, /*#__PURE__*/React.createElement("div", {
-        className: "min-w-0"
-      }, /*#__PURE__*/React.createElement("div", {
-        className: "flex items-center gap-2 flex-wrap"
-      }, /*#__PURE__*/React.createElement("span", {
-        className: `flex items-center gap-1 text-[10px] uppercase tracking-wide px-2 py-0.5 rounded-full ${live.tone || 'bg-stone-100 text-stone-600'}`
-      }, isCancelled && /*#__PURE__*/React.createElement(Ban, {
-        className: "w-2.5 h-2.5"
-      }), isNoShow && /*#__PURE__*/React.createElement(UserX, {
-        className: "w-2.5 h-2.5"
-      }), badgeLabel), live.key === 'completed' && labels[d.id] && /*#__PURE__*/React.createElement("span", {
-        className: "text-[10px] uppercase tracking-wide px-2 py-0.5 rounded-full bg-stone-100 text-stone-600"
-      }, labels[d.id])), /*#__PURE__*/React.createElement("div", {
-        className: "mt-1 flex items-center gap-1 text-sm text-stone-600"
-      }, /*#__PURE__*/React.createElement(MapPin, {
-        className: "w-3.5 h-3.5 shrink-0"
-      }), /*#__PURE__*/React.createElement("span", null, d.location)), d.date && /*#__PURE__*/React.createElement("div", {
-        className: "mt-0.5 flex items-center gap-1 text-sm text-stone-600"
-      }, /*#__PURE__*/React.createElement(Calendar, {
-        className: "w-3.5 h-3.5 shrink-0"
-      }), /*#__PURE__*/React.createElement("span", null, d.date)), d.venues && /*#__PURE__*/React.createElement("p", {
-        className: "mt-2 text-sm text-stone-800"
-      }, d.venues), d.notes && /*#__PURE__*/React.createElement("p", {
-        className: "mt-1 text-sm text-stone-500"
-      }, d.notes), avgD !== null && /*#__PURE__*/React.createElement("div", {
-        className: "mt-2 flex items-center gap-1.5 text-sm font-semibold text-amber-600"
-      }, /*#__PURE__*/React.createElement(Star, {
-        className: "w-3.5 h-3.5 fill-amber-500 text-amber-500"
-      }), " ", avgD.toFixed(1)), d.outcome && /*#__PURE__*/React.createElement("p", {
-        className: "mt-1 text-xs text-stone-600"
-      }, d.outcome)), /*#__PURE__*/React.createElement("div", {
-        className: "flex flex-col gap-1 shrink-0"
-      }, /*#__PURE__*/React.createElement("button", {
-        onClick: () => startEditDate(d),
-        className: "p-1.5 text-stone-500 hover:text-stone-900 rounded focus:outline-none focus:ring-2 focus:ring-stone-900"
-      }, /*#__PURE__*/React.createElement(Pencil, {
-        className: "w-4 h-4"
-      })), /*#__PURE__*/React.createElement("button", {
-        onClick: () => askConfirm({
-          title: 'Delete this date?',
-          body: (d.date ? formatDayLabel(d.date) : 'This date') + (d.location ? ' at ' + d.location : '') + ' will be removed.',
-          detail: (d.notes || '').trim() ? 'Your write-up of it goes too, and nothing else records what happened.' : 'There is no undo.',
-          confirmLabel: 'Delete date',
-          run: () => removeDate(d.id)
-        }),
-        className: "p-1.5 text-stone-500 hover:text-red-700 rounded focus:outline-none focus:ring-2 focus:ring-stone-900"
-      }, /*#__PURE__*/React.createElement(Trash2, {
-        className: "w-4 h-4"
-      })))));
-    })), /*#__PURE__*/React.createElement(MyReadCard, {
-      myRead: selected.myRead,
-      coachRead: selected.coachRead,
-      onEdit: () => setShowMyRead(true)
-    }), /*#__PURE__*/React.createElement(ProfileCard, {
-      profile: selected.profile || emptyProfile(),
-      onEdit: () => setShowProfileEdit(true),
-      onImport: () => {
-        setProfileImportTarget(selected.id);
-        setShowProfileImport(true);
-      }
-    }), /*#__PURE__*/React.createElement(PhotosSection, {
-      photos: selected.photos || [],
-      onView: setLightbox,
-      profilePhotoId: selected.profilePhotoId,
-      onAddFiles: addPhotosToSelected,
-      onCrop: ph => setCropping(ph),
-      onDelete: id => askConfirm({
-        title: 'Delete this photo?',
-        body: 'It is removed from her record on every device once this syncs.',
-        confirmLabel: 'Delete photo',
-        run: () => deletePhoto(id)
-      }),
-      onSetProfile: setProfilePhoto
-    }), unresolvedDates(selected).length > 0 && /*#__PURE__*/React.createElement("div", {
-      className: "bg-amber-50 border border-amber-200 rounded-lg p-3 mb-4"
-    }, /*#__PURE__*/React.createElement("p", {
-      className: "text-sm text-amber-900 font-medium mb-2"
-    }, "Did this happen?"), unresolvedDates(selected).map(d => /*#__PURE__*/React.createElement("div", {
-      key: d.id,
-      className: "flex items-center justify-between gap-2 mb-1.5 last:mb-0"
-    }, /*#__PURE__*/React.createElement("span", {
-      className: "text-sm text-amber-900 min-w-0 truncate"
-    }, formatDayLabel(d.date), " — ", d.location || 'venue not recorded'), /*#__PURE__*/React.createElement("div", {
-      className: "flex gap-1.5 shrink-0"
-    }, /*#__PURE__*/React.createElement("button", {
-      onClick: () => resolvePastDate(d, 'Completed'),
-      className: "text-xs bg-stone-900 text-white rounded px-2 py-1"
-    }, "Yes, write it up"), /*#__PURE__*/React.createElement("button", {
-      onClick: () => resolvePastDate(d, 'Cancelled'),
-      className: "text-xs border border-amber-300 text-amber-900 rounded px-2 py-1"
-    }, "No"))))), /*#__PURE__*/React.createElement(ConversationSection, {
+    }), /*#__PURE__*/React.createElement(ConversationSection, {
       summary: selected.chatSummary || '',
       chronology: buildChronology(selected),
       onAddFiles: addConversationFromFiles,
@@ -20772,8 +20722,69 @@ function RelationshipTracker() {
       }, {}),
       needsSummary: (selected.conversationDays || []).filter(dayNeedsCondense).length,
       onSummarise: tidyChatDays,
-      personName: selected.name
-    })), contactNote && /*#__PURE__*/React.createElement(ContactNoteModal, {
+      personName: selected.name,
+      onAddDate: startAddDate,
+      onDeleteDate: askDeleteDate,
+      dateLabels: labels
+    }), /*#__PURE__*/React.createElement(StatusPanel, {
+      read: selected.coachRead || null,
+      busy: coachBusy,
+      error: coachError,
+      onRefresh: refreshCoachRead,
+      onOpenSettings: () => setShowSettings(true),
+      myRead: selected.myRead,
+      person: selected
+    }), /*#__PURE__*/React.createElement(CoachChat, {
+      person: selected,
+      messages: selected.coachChat || [],
+      busy: chatBusy,
+      error: chatError,
+      onAsk: askCoachQuestion,
+      onClear: () => askConfirm({
+        title: 'Clear this conversation?',
+        body: 'Everything you have asked the coaches about ' + selected.name + ' is removed.',
+        detail: 'Her record, dates and messages are untouched.',
+        confirmLabel: 'Clear it',
+        run: clearCoachChat
+      })
+    }), /*#__PURE__*/React.createElement(MyReadCard, {
+      myRead: selected.myRead,
+      coachRead: selected.coachRead,
+      onEdit: () => setShowMyRead(true)
+    }), /*#__PURE__*/React.createElement(RelationshipTimeline, {
+      person: selected
+    }), /*#__PURE__*/React.createElement(Fold, {
+      title: "Profile",
+      testId: "profile",
+      summary: (() => {
+        const n = PROFILE_FIELDS.filter(([k]) => (selected.profile || {})[k]).length;
+        return n ? n + ' detail' + (n === 1 ? '' : 's') : 'Nothing recorded';
+      })()
+    }, /*#__PURE__*/React.createElement(ProfileCard, {
+      profile: selected.profile || emptyProfile(),
+      onEdit: () => setShowProfileEdit(true),
+      onImport: () => {
+        setProfileImportTarget(selected.id);
+        setShowProfileImport(true);
+      }
+    })), /*#__PURE__*/React.createElement(Fold, {
+      title: "Photos",
+      testId: "photos",
+      summary: (selected.photos || []).length ? (selected.photos || []).length + ' saved' : 'None saved'
+    }, /*#__PURE__*/React.createElement(PhotosSection, {
+      photos: selected.photos || [],
+      onView: setLightbox,
+      profilePhotoId: selected.profilePhotoId,
+      onAddFiles: addPhotosToSelected,
+      onCrop: ph => setCropping(ph),
+      onDelete: id => askConfirm({
+        title: 'Delete this photo?',
+        body: 'It is removed from her record on every device once this syncs.',
+        confirmLabel: 'Delete photo',
+        run: () => deletePhoto(id)
+      }),
+      onSetProfile: setProfilePhoto
+    }))), contactNote && /*#__PURE__*/React.createElement(ContactNoteModal, {
       people: people,
       initial: contactNote,
       onCancel: () => setContactNote(null),
@@ -21040,7 +21051,7 @@ function RelationshipTracker() {
       className: "flex items-center gap-1"
     }, /*#__PURE__*/React.createElement(Calendar, {
       className: "w-3.5 h-3.5"
-    }), "Matched ", p.dateMet)), /*#__PURE__*/React.createElement("div", {
+    }), formatShortDate(p.dateMet))), /*#__PURE__*/React.createElement("div", {
       className: "mt-1 flex items-center gap-3 text-sm"
     }, /*#__PURE__*/React.createElement("span", {
       className: "text-stone-500"
@@ -21996,7 +22007,7 @@ function MyReadCard({
     className: "flex items-center justify-between mb-2"
   }, /*#__PURE__*/React.createElement("h3", {
     className: "text-sm font-semibold text-stone-700"
-  }, "Where you stand"), /*#__PURE__*/React.createElement("button", {
+  }, "Your side"), /*#__PURE__*/React.createElement("button", {
     onClick: onEdit,
     className: "flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
   }, /*#__PURE__*/React.createElement(Pencil, {
@@ -23129,6 +23140,15 @@ function PhotosSection({
 
 // The record always shows the real date. "Today" is meaningless once you read it
 // back next month.
+// For facts that are dates rather than events: "Matched 8 Nov 2026".
+function formatShortDate(iso) {
+  if (!iso) return '';
+  return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric'
+  });
+}
 function formatDayLabel(iso) {
   if (!iso) return 'Undated';
   return new Date(iso + 'T00:00:00').toLocaleDateString('en-IE', {
@@ -23181,7 +23201,10 @@ function ConversationSection({
   onSummarise,
   dateNotes,
   onMoveDay,
-  personName
+  personName,
+  onAddDate,
+  onDeleteDate,
+  dateLabels
 }) {
   const allItems = chronology || [];
   const [busy, setBusy] = useState(false);
@@ -23217,24 +23240,28 @@ function ConversationSection({
   return /*#__PURE__*/React.createElement("div", {
     ...intake.handlers,
     className: `bg-white border rounded-lg p-4 mb-4 ${intake.dragging ? 'border-stone-900 bg-stone-50' : 'border-stone-200'}`
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "flex items-center justify-between mb-3"
   }, /*#__PURE__*/React.createElement("h3", {
-    className: "text-sm font-semibold text-stone-700"
+    className: "text-sm font-semibold text-stone-700 mb-2"
   }, "Timeline", intake.dragging ? ' — drop to read it' : ''), /*#__PURE__*/React.createElement("div", {
-    className: "flex gap-1.5"
+    className: "grid grid-cols-3 gap-1.5 mb-3",
+    "data-timeline-actions": true
   }, /*#__PURE__*/React.createElement("button", {
-    onClick: onAddContact,
-    className: "flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
-  }, /*#__PURE__*/React.createElement(Pencil, {
-    className: "w-3.5 h-3.5"
-  }), " Write it up"), /*#__PURE__*/React.createElement("button", {
     onClick: () => inputRef.current && inputRef.current.click(),
     disabled: busy,
-    className: "flex items-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100 disabled:opacity-60"
+    className: "flex items-center justify-center gap-1.5 text-sm font-medium text-white bg-stone-900 rounded-md px-2 py-1.5 hover:bg-stone-800 disabled:opacity-60"
   }, /*#__PURE__*/React.createElement(Camera, {
     className: "w-3.5 h-3.5"
-  }), " ", busy ? 'Reading…' : 'Add chat'))), /*#__PURE__*/React.createElement("input", {
+  }), " ", busy ? 'Reading…' : 'Add chat'), onAddDate && /*#__PURE__*/React.createElement("button", {
+    onClick: onAddDate,
+    className: "flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100"
+  }, /*#__PURE__*/React.createElement(Plus, {
+    className: "w-3.5 h-3.5"
+  }), " Add date"), /*#__PURE__*/React.createElement("button", {
+    onClick: onAddContact,
+    className: "flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100"
+  }, /*#__PURE__*/React.createElement(Pencil, {
+    className: "w-3.5 h-3.5"
+  }), " Write up")), /*#__PURE__*/React.createElement("input", {
     ref: inputRef,
     type: "file",
     accept: "image/*",
@@ -23275,7 +23302,7 @@ function ConversationSection({
     className: "text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2 mb-3"
   }, summary), allItems.length === 0 ? /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-stone-500"
-  }, "Nothing logged yet.") : /*#__PURE__*/React.createElement("div", {
+  }, "Nothing logged yet. Add a chat screenshot, a date, or write up a call.") : /*#__PURE__*/React.createElement("div", {
     className: "space-y-2"
   }, hidden > 0 && /*#__PURE__*/React.createElement("button", {
     onClick: () => setShowAll(true),
@@ -23303,6 +23330,8 @@ function ConversationSection({
       entry: item.entry,
       isLatest: isLatest,
       onEdit: () => onEditDate(item.entry),
+      onDelete: onDeleteDate ? () => onDeleteDate(item.entry) : null,
+      ordinalLabel: (dateLabels || {})[item.entry.id] || '',
       coachNote: (dateNotes || {})[item.entry.date] || ''
     }) : /*#__PURE__*/React.createElement(ChatDayCard, {
       day: item.day,
@@ -23614,11 +23643,117 @@ function ContactNoteModal({
     className: inputCls
   })));
 }
+
+// What needs doing with her, in one place at the top of her page: the next
+// date, past dates still waiting for an answer, and follow-ups from the chat.
+// Each is a tap to act on; nothing here is information for its own sake.
+function NextUpCard({
+  person,
+  onEditDate,
+  onCalendar,
+  onResolvePast,
+  onFollowUpDone,
+  onAddDate
+}) {
+  const upcoming = (person.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY()).sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
+  const unresolved = unresolvedDates(person);
+  const follow = openFollowUps(person);
+  const quiet = daysQuiet(person);
+  const labels = dateLabelsForPerson(person);
+  const nothing = !upcoming.length && !unresolved.length && !follow.length;
+  return /*#__PURE__*/React.createElement("div", {
+    className: "bg-white border border-stone-200 rounded-lg p-3 mb-4",
+    "data-next-up": true
+  }, /*#__PURE__*/React.createElement("h3", {
+    className: "text-sm font-semibold text-stone-700 mb-2"
+  }, "Next up"), upcoming.map(d => /*#__PURE__*/React.createElement("div", {
+    key: d.id,
+    className: "border border-emerald-200 bg-emerald-50 rounded-md p-2.5 mb-2",
+    "data-next-date": true
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-start justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "min-w-0"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-sm font-medium text-emerald-800"
+  }, labels[d.id] ? labels[d.id].charAt(0).toUpperCase() + labels[d.id].slice(1) + ' · ' : '', formatDayLabel(d.date), d.time ? ' at ' + d.time : ''), /*#__PURE__*/React.createElement("div", {
+    className: "text-sm text-stone-700"
+  }, d.location || 'Venue to be decided')), /*#__PURE__*/React.createElement("button", {
+    onClick: () => onEditDate(d),
+    className: "text-xs text-stone-500 hover:text-stone-900 shrink-0"
+  }, "Edit")), /*#__PURE__*/React.createElement("button", {
+    onClick: () => onCalendar(d),
+    className: "mt-2 flex items-center gap-1.5 text-xs font-medium text-stone-700 border border-stone-300 bg-white rounded-md px-2 py-1 hover:bg-stone-100"
+  }, /*#__PURE__*/React.createElement(Calendar, {
+    className: "w-3.5 h-3.5"
+  }), " Add to calendar"))), unresolved.map(d => /*#__PURE__*/React.createElement("div", {
+    key: d.id,
+    className: "border border-amber-200 bg-amber-50 rounded-md p-2.5 mb-2",
+    "data-unresolved": true
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-amber-900"
+  }, "Did your date on ", formatDayLabel(d.date), d.location ? ' at ' + d.location : '', " happen?"), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-1.5 mt-1.5"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => onResolvePast(d, 'Completed'),
+    className: "text-xs bg-stone-900 text-white rounded px-2 py-1"
+  }, "Yes, write it up"), /*#__PURE__*/React.createElement("button", {
+    onClick: () => onResolvePast(d, 'Cancelled'),
+    className: "text-xs border border-amber-300 text-amber-900 rounded px-2 py-1"
+  }, "No")))), follow.length > 0 && /*#__PURE__*/React.createElement("ul", {
+    className: "space-y-1.5 mb-1",
+    "data-follow-ups": true
+  }, follow.map(f => /*#__PURE__*/React.createElement("li", {
+    key: f.date,
+    className: "flex items-start gap-2"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => onFollowUpDone(f.date),
+    "aria-label": 'Done: ' + f.text,
+    className: "mt-0.5 w-4 h-4 shrink-0 rounded border border-stone-400 hover:border-stone-900 hover:bg-stone-100"
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "text-sm text-stone-800 min-w-0"
+  }, f.text, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs text-stone-400"
+  }, " · from ", pastDayLabel(f.date)))))), nothing && /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: `text-sm ${quiet === null ? 'text-stone-500' : quiet >= 21 ? 'text-red-700' : quiet >= 7 ? 'text-amber-700' : 'text-stone-600'}`
+  }, quiet === null ? 'Nothing logged yet.' : 'Nothing pending. Last contact ' + pastDayLabel(shiftDate(TODAY(), -quiet)) + '.'), person.stage !== 'Ended' && /*#__PURE__*/React.createElement("button", {
+    onClick: onAddDate,
+    className: "text-xs font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0"
+  }, "Plan a date")));
+}
+
+// A section folded to one line until opened — for things looked at now and then.
+function Fold({
+  title,
+  summary,
+  children,
+  testId
+}) {
+  const [open, setOpen] = useState(false);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mb-4",
+    "data-fold": testId
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => setOpen(v => !v),
+    "aria-expanded": open,
+    className: "w-full flex items-center justify-between bg-white border border-stone-200 rounded-lg px-3 py-2.5 hover:bg-stone-50"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-sm font-semibold text-stone-700"
+  }, title), /*#__PURE__*/React.createElement("span", {
+    className: "text-xs text-stone-500"
+  }, summary, summary ? ' · ' : '', open ? 'Hide' : 'Show')), open && /*#__PURE__*/React.createElement("div", {
+    className: "mt-2"
+  }, children));
+}
 function DateTimelineCard({
   entry,
   isLatest,
   onEdit,
-  coachNote
+  onDelete,
+  coachNote,
+  ordinalLabel
 }) {
   const avg = overallAvg(entry);
   const written = (entry.notes || '').trim();
@@ -23633,12 +23768,24 @@ function DateTimelineCard({
     className: `text-xs font-semibold flex items-center gap-1.5 ${happened ? 'text-stone-900' : 'text-stone-500'}`
   }, /*#__PURE__*/React.createElement(MapPin, {
     className: "w-3.5 h-3.5"
-  }), formatDayLabel(entry.date), entry.time ? ' at ' + entry.time : '', " · ", entry.status === 'Completed' ? 'met in person' : entry.status === 'Proposed' ? 'suggested, never happened' : entry.status === 'Upcoming' ? 'booked' : entry.status.toLowerCase()), /*#__PURE__*/React.createElement("button", {
+  }), formatDayLabel(entry.date), entry.time ? ' at ' + entry.time : '', " · ", entry.status === 'Completed' ? 'date' : entry.status === 'Proposed' ? 'suggested, never happened' : entry.status === 'Upcoming' ? entry.date < TODAY() ? 'did it happen?' : 'booked' : entry.status.toLowerCase()), /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center gap-2 shrink-0"
+  }, /*#__PURE__*/React.createElement("button", {
     onClick: onEdit,
-    className: "text-xs text-stone-500 hover:text-stone-900 shrink-0"
-  }, "Edit")), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-500 hover:text-stone-900"
+  }, "Edit"), onDelete && /*#__PURE__*/React.createElement("button", {
+    onClick: onDelete,
+    "aria-label": "Delete date",
+    className: "p-0.5 text-stone-300 hover:text-red-700"
+  }, /*#__PURE__*/React.createElement(Trash2, {
+    className: "w-3.5 h-3.5"
+  })))), /*#__PURE__*/React.createElement("p", {
     className: `text-sm font-medium ${happened ? 'text-stone-800' : 'text-stone-500'}`
-  }, entry.location || 'Venue not recorded'), avg !== null && /*#__PURE__*/React.createElement("p", {
+  }, happened && ordinalLabel && /*#__PURE__*/React.createElement("span", {
+    className: "text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5 mr-1.5 align-middle"
+  }, ordinalLabel), entry.location || 'Venue not recorded'), entry.venues && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-600 mt-0.5"
+  }, entry.venues), avg !== null && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500 mt-0.5"
   }, avg.toFixed(1), "/5 — chemistry ", entry.chemistry || '–', ", connection ", entry.connection || '–', ", compatibility ", entry.compatibility || '–'), entry.intimacy > 0 && /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-1.5 mt-1"
@@ -23651,7 +23798,9 @@ function DateTimelineCard({
     className: "mt-1"
   }), entry.outcome && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-600 mt-0.5"
-  }, entry.outcome), coachNote ? /*#__PURE__*/React.createElement("div", {
+  }, entry.outcome), written && /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-stone-600 mt-1.5 whitespace-pre-line"
+  }, written), coachNote ? /*#__PURE__*/React.createElement("div", {
     className: "mt-2 border-l-2 border-stone-900 pl-2.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] uppercase tracking-wide text-stone-400 mb-0.5"
@@ -23660,9 +23809,7 @@ function DateTimelineCard({
   }, coachNote)) : entry.status === 'Completed' && !written ? /*#__PURE__*/React.createElement("button", {
     onClick: onEdit,
     className: "mt-2 w-full text-left text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-2"
-  }, "Nothing written about this one — and nothing else records it. Add your account.") : entry.status === 'Completed' ? /*#__PURE__*/React.createElement("p", {
-    className: "mt-2 text-xs text-stone-400"
-  }, "Written up — refresh the read for the coach's take on it.") : null);
+  }, "Nothing written about this one — and nothing else records it. Add your account.") : null);
 }
 
 // ---------- Profile import modal (creates a new person from a screenshot) ----------

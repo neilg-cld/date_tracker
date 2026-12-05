@@ -6,7 +6,7 @@
     "setup": "mkdir -p vendor && cp node_modules/react/umd/react.production.min.js node_modules/react-dom/umd/react-dom.production.min.js vendor/ && node extract.js ../index.html",
     "check": "node scopecheck.js && node csscheck.js",
     "build": "node build.js",
-    "test": "node smoke.js && node tests/crypto.test.js && node tests/encryption.test.js && node tests/home.test.js && node tests/condense.test.js && node tests/chat-dates.test.js && node tests/dedup.test.js && node tests/panel.test.js && node tests/refine.test.js && node tests/slicing.test.js && node tests/profile-import.test.js",
+    "test": "node smoke.js && node tests/crypto.test.js && node tests/encryption.test.js && node tests/person-page.test.js && node tests/home.test.js && node tests/condense.test.js && node tests/chat-dates.test.js && node tests/dedup.test.js && node tests/panel.test.js && node tests/refine.test.js && node tests/slicing.test.js && node tests/profile-import.test.js",
     "release": "npm run check && npm run build && npm test && cp dist.html ../index.html"
   },
   "devDependencies": {
