@@ -17,7 +17,7 @@ function makeProfile(hueShift=0){const cv=createCanvas(W,H),g=cv.getContext('2d'
   return {buf:cv.toBuffer('image/png'),truth};}
 // ---------- the mocked Anthropic API ----------
 function mkApi(truth,{verify='ok',appName='Hinge'}={}){
-  const calls={extract:0,scan:0,verify:0};let plans=null;
+  const calls={extract:0,scan:0,verify:0,coach:0,coachPrompts:[]};let plans=null;
   const reply=(obj,status=200)=>({ok:status===200,status,json:async()=>status===200?{content:[{type:'text',text:JSON.stringify(obj)}],stop_reason:'end_turn'}:obj});
   async function fetch(w,url,init){
     const body=JSON.parse(init.body);const blocks=body.messages[0].content;const prompt=blocks[blocks.length-1].text||'';
@@ -48,6 +48,8 @@ function mkApi(truth,{verify='ok',appName='Hinge'}={}){
         const landscape=ar>1.3;out.push({n,faceVisible:!landscape,faceBox:landscape?null:{x:0.4,y:0.22,width:0.2,height:0.16},people:landscape?0:1,shot:landscape?'other':(ar>0.77?'upper body':'full body'),isPhotograph:true,cutOff:[]});}
       return reply({photos:out});
     }
+    if(/You are this man's dating coach/.test(prompt)){calls.coach++;calls.coachPrompts.push(prompt);
+      return reply({interestLevel:55,vibe:'Too early to call',status:'Opening read.',recommendation:'Send a short opener about the hiking.',nextSteps:[{step:'Ask about her favourite hike',why:'She led with it.'}],flags:[],coachViews:[],dateNotes:[]});}
     if(/say what it is/.test(prompt))return reply({kind:'profile',name:'Sinead',app:appName});
     return reply({error:{message:'unexpected prompt'}},400);
   }
@@ -82,9 +84,25 @@ const pressed=(u,re)=>!!u.byText('[data-origin-fields] button[aria-pressed="true
   check(/1 left out — no face visible/.test(u.root().textContent),'landscape view with no face left out');
   check(/Profile details \(\d+ found\)/.test(u.root().textContent)&&!/Bio \(extracted/.test(u.root().textContent),'details collapsed by default');
   check(!/Stage/.test([...u.root().querySelectorAll('label')].map(l=>l.textContent).join('|')),'no stage picker');
+  // The two attraction ratings are required before anything is saved.
+  check(!!u.doc.querySelector('[data-first-impressions]')&&/Required/.test(u.doc.querySelector('[data-first-impressions]').textContent),'first impressions asked for, marked required');
+  await u.click(u.byText('button',/Add as new match/));await u.wait(300);
+  check(u.stored().length===0&&/Rate both kinds of attraction/.test(u.root().textContent),'no ratings: not saved, and told why');
+  await u.click(u.doc.querySelector('[data-rating=physical] button[aria-label="4 stars"]'));
+  await u.click(u.byText('button',/Add as new match/));await u.wait(300);
+  check(u.stored().length===0&&/Rate profile attraction/.test(u.root().textContent),'one rating only: still not saved');
+  await u.click(u.doc.querySelector('[data-rating=profile] button[aria-label="3 stars"]'));
+  check(/Your starting interest: 60%/.test(u.root().textContent),'starting interest shown from the ratings (4 and 3 → 60%)');
   await u.click(u.byText('button',/Add as new match/));await u.wait(400);
   let s=u.stored()[0];
   check(s&&s.stage==='New match','saved as New match');
+  check(s.myRead.attractionPhysical===4&&s.myRead.attractionProfile===3&&s.myRead.interest===60&&s.myRead.interestSource==='seeded'&&s.myRead.intention==='','ratings saved, interest seeded at 60%, what he wants left to the default');
+  await u.until(()=>u.stored()[0].coachRead,20000);
+  s=u.stored()[0];
+  check(api.calls.coach===1&&s.coachRead.interestLevel===55,'the coaches\' first read ran on saving, once');
+  check(/First impressions — physical attraction: 4\/5; profile attraction: 3\/5/.test(api.calls.coachPrompts[0]),'the first read is given both ratings');
+  check(/THIS IS THE OPENING READ/.test(api.calls.coachPrompts[0])&&/starting point worked out from your attraction ratings/.test(api.calls.coachPrompts[0]),'and told it is the opening read, with the seeded interest flagged');
+  check(!!s.coachRead.inputsKey,'the read records what it was given');
   check(s.stageHistory.length===1&&s.stageHistory[0].stage==='New match','stage history starts at New match');
   check(s.origin.how==='app'&&s.origin.app==='Hinge'&&s.origin.firstMove==='her'&&s.origin.opener==='Love the hiking photo'&&s.origin.source==='profile','origin recorded: Hinge, she liked first, her comment, from a profile import');
   check(s.meetingChannel==='Hinge','channel derived from origin');
@@ -146,12 +164,23 @@ const pressed=(u,re)=>!!u.byText('[data-origin-fields] button[aria-pressed="true
   await u.click(u.byText('[data-origin-fields] button',/^I did$/));
   await u.click(u.byText('[data-origin-fields] button',/^Yesterday$/));
   await u.click(u.byText('button',/^\s*Save\s*$/));await u.wait(300);
+  check(!u.stored().find(p=>p.name==='Ciara'),'manual add without ratings is not saved');
+  await u.click(u.doc.querySelector('[data-rating=physical] button[aria-label="5 stars"]'));
+  await u.click(u.doc.querySelector('[data-rating=profile] button[aria-label="5 stars"]'));
+  check(/How she came across/.test(u.doc.querySelector('[data-first-impressions]').textContent),'met in person: profile rating is about how she came across');
+  await u.click(u.byText('button',/^\s*Save\s*$/));await u.wait(300);
   s=u.stored().find(p=>p.name==='Ciara');
+  check(s&&s.myRead.interest===90&&s.myRead.attractionPhysical===5,'5 and 5 seeds 90%');
+  check(/Add your Anthropic API key in Settings to get the coaches' first read/.test(u.root().textContent),'no API key: saved, and told why there is no first read');
+  check(!!u.doc.querySelector('[data-next-up]'),'her page opens after adding her');
   check(s&&s.stage==='New match'&&s.origin.how==='in person'&&s.origin.where==='Kaph, Drury St'&&s.origin.firstMove==='me'&&s.origin.source==='manual','manual add: New match, met in person at Kaph, I moved first');
   check(s.meetingChannel==='In person'&&s.dateMet===(()=>{const d=new Date();d.setDate(d.getDate()-1);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')})(),'channel and date recorded');
   // duplicate phone blocked
+  await u.click(u.byText('button',/All people/));await u.wait(200);
   await u.click(u.byText('button',/^\s*Add\s*$/));
   u.type(u.doc.querySelector('input[autocomplete="off"]'),'O');
+  await u.click(u.doc.querySelector('[data-rating=physical] button[aria-label="2 stars"]'));
+  await u.click(u.doc.querySelector('[data-rating=profile] button[aria-label="2 stars"]'));
   u.type(u.doc.querySelector('input[type=tel]'),'087 123 4567');
   await u.click(u.byText('button',/^\s*Save\s*$/));await u.wait(300);
   check(u.stored().length===2&&/already saved for Orla/.test(u.root().textContent),'same phone number as Orla → blocked with a clear message');

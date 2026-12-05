@@ -837,6 +837,43 @@ const Sync = {
   },
 };
 
+// ---------- What you want from dating (synced, applies to everyone) ----------
+// One default for every entry, set once in Settings. A person can override it.
+// It travels with the synced data (encrypted with everything else), and each
+// copy carries its own updatedAt so the most recent edit wins on any device.
+const Prefs = {
+  KEY: 'rt:prefs',
+  empty() { return { objective: '', objectiveNote: '', updatedAt: '' }; },
+  get() {
+    try {
+      const raw = JSON.parse(Local.get(this.KEY) || 'null');
+      if (!raw || typeof raw !== 'object') return this.empty();
+      return {
+        objective: typeof raw.objective === 'string' ? raw.objective : '',
+        objectiveNote: typeof raw.objectiveNote === 'string' ? raw.objectiveNote : '',
+        updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+      };
+    } catch (e) { return this.empty(); }
+  },
+  set(patch) {
+    const next = { ...this.get(), ...patch, updatedAt: new Date().toISOString() };
+    Local.set(this.KEY, JSON.stringify(next));
+    return next;
+  },
+  // A copy from sync or a backup is taken only if it is newer than this one.
+  adopt(remote) {
+    if (!remote || typeof remote !== 'object' || !remote.updatedAt) return false;
+    const mine = this.get();
+    if (mine.updatedAt && mine.updatedAt >= remote.updatedAt) return false;
+    Local.set(this.KEY, JSON.stringify({
+      objective: String(remote.objective || ''),
+      objectiveNote: String(remote.objectiveNote || ''),
+      updatedAt: String(remote.updatedAt),
+    }));
+    return true;
+  },
+};
+
 async function ghFetch(path, options) {
   const token = Sync.token();
   if (!token) throw new Error('No sync token set');
@@ -897,6 +934,7 @@ async function parseSyncContent(content) {
     updatedAt: payload.updatedAt || '',
     device: payload.device || '',
     people: Array.isArray(payload.people) ? payload.people.map(backfillPerson) : [],
+    prefs: payload.prefs && typeof payload.prefs === 'object' ? payload.prefs : null,
     encrypted: isEncryptedEnvelope(parsed),
   };
 }
@@ -962,6 +1000,7 @@ async function ghPull(hops) {
   try {
     const remote = await parseSyncContent(content);
     if (remote.encrypted && !Sync.encrypted()) Sync.setEncrypted(true);
+    remote.prefsAdopted = Prefs.adopt(remote.prefs);
     return remote;
   } catch (e) {
     if (e.code === 'MOVED' && e.movedTo && n < 2) { switchSyncGist(e.movedTo, true); return ghPull(n + 1); }
@@ -1001,7 +1040,7 @@ async function ghPush(people) {
   const id = Sync.gistId();
   if (!id) throw new Error('Not connected');
   const updatedAt = new Date().toISOString();
-  const payload = { updatedAt, device: deviceLabel(), people };
+  const payload = { updatedAt, device: deviceLabel(), people, prefs: Prefs.get() };
   let file, content;
   if (Sync.encrypted()) {
     const k = await SyncKeyStore.get();
@@ -1061,13 +1100,14 @@ async function enableSyncEncryption(passphrase, localPeople, onStep) {
   const text = await readGistFile(current);
   if (text) {
     const remote = await parseSyncContent(text);
+    Prefs.adopt(remote.prefs);
     merged = mergePeopleLists(localPeople, remote.people).people;
   }
   step('Locking your data with your passphrase…');
   const salt = randomBytes(16);
   const key = await deriveSyncKey(passphrase, salt);
   const updatedAt = new Date().toISOString();
-  const envelope = await sealData({ updatedAt, device: deviceLabel(), people: merged }, key, salt);
+  const envelope = await sealData({ updatedAt, device: deviceLabel(), people: merged, prefs: Prefs.get() }, key, salt);
   step('Uploading the encrypted copy…');
   const created = await ghFetch('/gists', {
     method: 'POST',
@@ -1277,6 +1317,8 @@ function readIsStale(person) {
   // Anything added or changed after the read — even an hour later — means the
   // read did not see it.
   if (person.recordChangedAt && person.recordChangedAt > read.generatedAt) return true;
+  // What he wants, or how he rates her, changed since the coaches read it.
+  if (read.inputsKey && read.inputsKey !== coachInputsKey(person)) return true;
   const today = TODAY();
   const dates = (person.dates || []).map(d => d.date).filter(Boolean);
   const past = [lastActivity(person), person.lastContact, ...dates]
@@ -1790,8 +1832,12 @@ const LIFE_FIT_OPTIONS = ['Fits my life well', 'Some friction', 'Pulling against
 function emptyMyRead() {
   return {
     interest: null,          // 0-100, your side, mirroring hers
-    intention: '',
-    attraction: 0,           // 1-5
+    interestSource: '',      // 'seeded' from the attraction ratings until he moves it himself ('manual')
+    intention: '',           // blank = follow the default in Settings
+    intentionNote: '',       // optional, what you want with her specifically
+    attractionPhysical: 0,   // 1-5, her looks
+    attractionProfile: 0,    // 1-5, what she put across: profile, prompts, or how she came across in person
+    attraction: 0,           // 1-5, the single rating from before v4 — kept, shown only if the two above are blank
     enjoyment: 0,            // 1-5, how much you like her company
     travel: '',
     schedules: '',
@@ -1809,8 +1855,83 @@ function intentionLabel(key) {
 
 function myReadIsEmpty(r) {
   if (!r) return true;
-  return r.interest === null && !r.intention && !r.attraction && !r.enjoyment
+  return r.interest === null && !r.intention && !r.intentionNote && !r.attraction && !r.enjoyment
+    && !r.attractionPhysical && !r.attractionProfile
     && !r.travel && !r.schedules && !r.lifeFit && !r.dealbreakers && !r.notes && !(r.flags || []).length;
+}
+
+// The objectives that make sense as a default for everyone. Friendship and
+// winding down only ever describe one particular person.
+const DEFAULT_OBJECTIVE_KEYS = ['undecided', 'shortterm', 'ongoing_casual', 'open_serious', 'longterm'];
+
+// What he wants with her: his own setting for her if he made one, otherwise the
+// default from Settings.
+function effectiveObjective(person) {
+  const r = { ...emptyMyRead(), ...((person && person.myRead) || {}) };
+  const prefs = Prefs.get();
+  const own = INTENTIONS.find(i => i.key === r.intention);
+  if (own) return { ...own, note: r.intentionNote || '', source: 'own', defaultNote: prefs.objectiveNote || '' };
+  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  if (def) return { ...def, note: r.intentionNote || '', source: 'default', defaultNote: prefs.objectiveNote || '' };
+  return null;
+}
+
+// His starting interest, from how attracted he is. Looks weigh a little more than
+// the profile at the start, because nothing else is known yet. 1/5 on both is
+// 10%, 3/5 is 50%, 5/5 is 90%, in steps of 5. He can move it at any time, and
+// once he has, the ratings no longer touch it.
+const SEED_PHYSICAL_WEIGHT = 0.6;
+function seedInterest(physical, profile) {
+  const ph = Number(physical) || 0, pr = Number(profile) || 0;
+  if (!ph && !pr) return null;
+  const v = ph && pr ? ph * SEED_PHYSICAL_WEIGHT + pr * (1 - SEED_PHYSICAL_WEIGHT) : (ph || pr);
+  return Math.round((((v - 1) / 4) * 80 + 10) / 5) * 5;
+}
+
+function reseedInterest(r) {
+  if (r.interestSource === 'manual') return r;
+  const seeded = seedInterest(r.attractionPhysical, r.attractionProfile);
+  if (seeded === null) return r;
+  return { ...r, interest: seeded, interestSource: 'seeded' };
+}
+
+// The essentials asked for when anyone is added.
+function emptyFirstImpressions() {
+  return { physical: 0, profile: 0, intention: '', intentionNote: '' };
+}
+
+function firstImpressionsMissing(fi) {
+  const f = fi || {};
+  if (!f.physical && !f.profile) return 'Rate both kinds of attraction — physical and profile — before saving. The coaches\' first read is built on them.';
+  if (!f.physical) return 'Rate physical attraction before saving.';
+  if (!f.profile) return 'Rate profile attraction before saving.';
+  return '';
+}
+
+function myReadFromFirstImpressions(fi) {
+  const f = { ...emptyFirstImpressions(), ...(fi || {}) };
+  return reseedInterest({
+    ...emptyMyRead(),
+    attractionPhysical: f.physical,
+    attractionProfile: f.profile,
+    intention: f.intention || '',
+    intentionNote: (f.intentionNote || '').trim(),
+  });
+}
+
+// What the coaches were told about him and what he wants. A read made before
+// any of it changed is out of date.
+function coachInputsKey(person) {
+  const r = { ...emptyMyRead(), ...((person && person.myRead) || {}) };
+  const obj = effectiveObjective(person);
+  const text = JSON.stringify([
+    obj ? [obj.key, obj.source, obj.note, obj.defaultNote] : null,
+    r.attractionPhysical, r.attractionProfile, r.attraction, r.enjoyment, r.interest,
+    r.travel, r.schedules, r.lifeFit, r.dealbreakers, r.notes, r.flags || [],
+  ]);
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36);
 }
 
 // The gap between what she is giving and what you are giving is the whole game.
@@ -4808,7 +4929,7 @@ USE HIS SIDE THROUGHOUT, NOT AS AN AFTERTHOUGHT. Where he has recorded his own i
 - Weigh his logistics answers as part of whether this is worth his time.
 - If he has recorded nothing, say plainly that the read is one-sided without it and point him at "Where you stand".
 
-WHAT HE WANTS DECIDES WHAT GOOD LOOKS LIKE. You may be told his intention. Advice must follow it rather than assuming everyone is chasing a wife:
+WHAT HE WANTS DECIDES WHAT GOOD LOOKS LIKE. You may be told his intention — either his default for everyone or one he set for her, which overrides the default. Advice must follow it rather than assuming everyone is chasing a wife:
 - Seeing what's there — help him find out quickly: get her in front of him and see whether there is anything in the room.
 - Short-term / fun — do not push him toward commitment talk or long-horizon compatibility. Attraction and easy logistics matter; her views on children do not. Be straight about one thing: she is entitled to know it is not going somewhere, and stringing her along is beneath him.
 - Ongoing but casual — protect the rhythm. The risk is drift into an unspoken relationship neither of you chose.
@@ -4826,6 +4947,15 @@ PHYSICAL PROGRESSION, WHERE HE HAS RECORDED IT. He rates each meeting on a five 
 - Fast progression is not the same as high interest. Doc Love's test still applies: does she also make time for him, initiate, and hold arrangements? Where the physical side runs ahead of everything else, say so plainly.
 - Where he has left it blank, say nothing about it. Do not speculate, and never push him toward escalating. He sets the pace he wants.
 - Match it against his stated intention: for something short-term the pace is the point, and for a partner it is one thread among compatibility, availability and how she treats him.
+
+FIRST IMPRESSIONS. He rates two kinds of attraction when he adds someone, each out of 5: PHYSICAL (her looks, from her photos or from meeting her) and PROFILE (what she put across — her bio and prompts, or how she came across if they met in person). Use them from the very first read:
+- They measure HIS appetite, never her interest. A high rating must not raise her interest level.
+- His own starting interest level is worked out from these two ratings until he moves it himself.
+- Physical high, profile low: the question is chemistry in person — get to a short first meeting rather than investing in long texting.
+- Profile high, physical low: be straight with him — a meeting can change it, but if it does not, end it cleanly rather than drifting into a pen pal.
+- Both low: say plainly whether this is worth his time at all, given what he wants.
+- Both high: the risk is over-investing early and making it easy for her; invest in proportion to what she gives back.
+- Often the ratings do not change the move at all. When that is the case, say so in a few words rather than forcing them into the advice.
 
 LOGISTICS ARE PART OF COMPATIBILITY, not an afterthought. Ninety minutes of driving, schedules that never line up, or a life that pulls against his own will kill a promising thing regardless of chemistry — and are worth tolerating for something genuinely good. Weigh what he told you about travel, schedules and fit, and say when the practical picture undermines the romantic one.
 
@@ -5007,14 +5137,27 @@ function buildCoachContext(person, brief) {
     + (cancelled ? '; ' + cancelled + ' cancelled or no-show' : '') + '.');
 
   const mine = { ...emptyMyRead(), ...(person.myRead || {}) };
-  if (!myReadIsEmpty(mine)) {
+  const objective = effectiveObjective(person);
+  if (!myReadIsEmpty(mine) || objective) {
     lines.push('--- YOUR SIDE (you told the app this yourself) ---');
-    if (mine.intention) {
-      const def = INTENTIONS.find(i => i.key === mine.intention);
-      lines.push('Your intention with her: ' + (def ? def.label + ' — ' + def.blurb : mine.intention));
+    if (objective) {
+      lines.push((objective.source === 'own'
+        ? 'What you want with her (set for her specifically): '
+        : 'What you want from dating (your default for everyone — you have not set anything different for her): ')
+        + objective.label + ' — ' + objective.blurb);
+      if (objective.defaultNote && objective.source === 'default') lines.push('In your own words, what you want from dating: ' + objective.defaultNote);
+      if (objective.note) lines.push('In your own words, what you want with her: ' + objective.note);
     }
-    if (typeof mine.interest === 'number') lines.push('Your own interest level: ' + mine.interest + '/100');
-    if (mine.attraction) lines.push('Attraction: ' + mine.attraction + '/5');
+    if (mine.attractionPhysical || mine.attractionProfile) {
+      lines.push('First impressions — physical attraction: ' + (mine.attractionPhysical ? mine.attractionPhysical + '/5' : 'not rated')
+        + '; profile attraction: ' + (mine.attractionProfile ? mine.attractionProfile + '/5' : 'not rated') + '.');
+    } else if (mine.attraction) {
+      lines.push('Attraction (a single overall rating): ' + mine.attraction + '/5');
+    }
+    if (typeof mine.interest === 'number') {
+      lines.push('Your own interest level: ' + mine.interest + '/100'
+        + (mine.interestSource === 'seeded' ? ' (a starting point worked out from your attraction ratings — you have not adjusted it yet)' : ''));
+    }
     if (mine.enjoyment) lines.push('How much you enjoy her company: ' + mine.enjoyment + '/5');
     if (mine.travel) lines.push('Travel to see her: ' + mine.travel);
     if (mine.schedules) lines.push('Schedules: ' + mine.schedules);
@@ -5023,9 +5166,23 @@ function buildCoachContext(person, brief) {
     (mine.flags || []).forEach(f => lines.push('You have already clocked: ' + f));
     if (mine.notes) lines.push('Your own notes on where you stand: ' + mine.notes);
     lines.push('--- end of your side ---');
+    if (!objective) {
+      lines.push('You have not said what you want — no default in Settings and nothing set for her. Say in one line that the '
+        + 'advice would be sharper with it, and point him at Settings.');
+    }
   } else {
     lines.push('You have not recorded your own intention or interest level for her. Say plainly in the status that '
       + 'you cannot judge whether to invest without knowing what he wants, and ask him to fill in "Where you stand".');
+  }
+
+  // The first read on someone just added has almost nothing to go on — say so,
+  // so it reads her profile and his first impressions rather than inventing a history.
+  const hasHistory = (person.dates || []).length || (person.conversationDays || []).length || (person.contactLog || []).length;
+  if (!person.coachRead && !hasHistory) {
+    lines.push('THIS IS THE OPENING READ: she has just been added. All there is to go on is how it started, her profile '
+      + 'and your first impressions. Read what her profile tells you about her and about the likely fit with what he wants, '
+      + 'set her interest level from whatever the start shows (a like from her with a comment is a real signal; a plain match '
+      + 'is not), and make the next move the opening one. Keep the status short — there is no history to describe.');
   }
 
   const sig = conversationSignals(person);
@@ -5116,6 +5273,7 @@ async function generateCoachSummary(person, onProgress) {
       .map(x => ({ step: String((x && x.step) || '').trim(), why: String((x && x.why) || '').trim() }))
       .filter(x => x.step).slice(0, 3),
     generatedAt: new Date().toISOString(),
+    inputsKey: coachInputsKey(person),
     flags: (Array.isArray(result.flags) ? result.flags : (Array.isArray(result.redFlags) ? result.redFlags : []))
       .map(f => ({
         flag: String(f.flag || '').trim(),
@@ -5218,9 +5376,9 @@ function StatusPanel({ read, busy, error, onRefresh, onOpenSettings, myRead, per
           </button>
         )}
       </div>
-      {!needsKey && !error && myReadIsEmpty(myRead) && (
+      {!needsKey && !error && !effectiveObjective(person || { myRead }) && (
         <p className="text-xs text-amber-700 mb-2">
-          Fill in "Where you stand" below first — without your intention the advice is generic.
+          Set what you want from dating in Settings — without it the advice is generic.
         </p>
       )}
       {needsKey && !error && (
@@ -5796,12 +5954,24 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.10.0';
+const APP_VERSION = '4.0.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.0.0', date: '2026-12-05', changes: [
+      ['added', 'Adding anyone now asks for two ratings, each out of five: physical attraction and profile attraction. Both are required, whether you add her by hand, from a profile or from a chat. For someone met in person, profile attraction means how she came across'],
+      ['added', 'Your starting interest level is worked out from the two ratings (3 and 3 is 50%, 5 and 5 is 90%; looks count slightly more). It follows the ratings until you move it yourself'],
+      ['added', 'What you want from dating is now set once in Settings and applies to everyone, with your own words if you like. It syncs to your other devices with the rest of your data, encrypted. Anyone can be given something different under Where you stand'],
+      ['added', 'The coaches give their first read as soon as she is saved, built on her profile, how it started, your two ratings and what you want. From a chat import, it runs once the chat is in'],
+      ['changed', 'The coaches are told what the ratings mean: they describe your appetite, not her interest, and often do not change the move at all'],
+      ['changed', 'A read is marked out of date when what you want, your ratings or anything else under Where you stand changes after it'],
+      ['changed', 'Where you stand shows physical and profile attraction in place of the single attraction rating. An older single rating is kept and still shown until you rate both'],
+      ['fixed', 'Leaving out the name when adding from a profile was blocked with no message'],
+    ],
+  },
   {
     version: '3.10.0', date: '2026-12-05', changes: [
       ['changed', 'All advice in Next up now comes from the coaches. Their read gives up to three concrete next steps specific to her, which can include a deliberate "don\'t", each with a short reason, and you tick them off as you go. Steps you have done are passed back so they are not repeated'],
@@ -6694,6 +6864,7 @@ function RelationshipTracker() {
   const [showPersonForm, setShowPersonForm] = useState(false);
   const [personEditId, setPersonEditId] = useState(null);
   const [personForm, setPersonForm] = useState(emptyPersonForm);
+  const [newFirstImp, setNewFirstImp] = useState(emptyFirstImpressions);
   const [showProfileImport, setShowProfileImport] = useState(false);
   const [profileImportTarget, setProfileImportTarget] = useState(null);
   const [showChatImport, setShowChatImport] = useState(false);
@@ -6723,8 +6894,13 @@ function RelationshipTracker() {
   const [syncConflict, setSyncConflict] = useState(null);
   const pushTimer = React.useRef(null);
   const [contactNote, setContactNote] = useState(null);
-  const [coachBusy, setCoachBusy] = useState(false);
-  const [coachError, setCoachError] = useState('');
+  // Reads can run for several people at once (a batch of new profiles), so
+  // busy and error are kept per person.
+  const [coachBusyIds, setCoachBusyIds] = useState([]);
+  const [coachErrors, setCoachErrors] = useState({});
+  const coachBusyRef = React.useRef(new Set());
+  const firstReadAfterChat = React.useRef(new Set());   // new people from a chat import: read once the chat is in
+  const [prefsVersion, setPrefsVersion] = useState(0);
   const [chatBusy, setChatBusy] = useState(false);
   const [chatError, setChatError] = useState('');
 
@@ -6805,6 +6981,7 @@ function RelationshipTracker() {
 
   async function persist(nextIn) {
     const next = stampRecordChanges(peopleRef.current, nextIn);
+    peopleRef.current = next;      // so work that follows straight on (a first read) sees it
     setPeople(next);
     try {
       const res = await DataStore.set('people-list', JSON.stringify(next));
@@ -6845,6 +7022,7 @@ function RelationshipTracker() {
     setSyncState(s2 => ({ ...s2, status: 'syncing', error: '' }));
     try {
       const remote = await ghPull();
+      if (remote && remote.prefsAdopted) setPrefsVersion(v => v + 1);
       if (!remote) {
         setSyncState({ status: 'idle', last: Sync.lastPull(), error: '' });
         if (!atStartup) setNotice('Nothing stored in sync yet.');
@@ -6930,6 +7108,7 @@ function RelationshipTracker() {
     try {
       const info = await ghConnect();
       const remote = await ghPull();
+      if (remote && remote.prefsAdopted) setPrefsVersion(v => v + 1);
       if (remote && remote.people.length && !peopleRef.current.length) {
         setPeople(remote.people);
         await DataStore.set('people-list', JSON.stringify(remote.people));
@@ -6997,6 +7176,8 @@ function RelationshipTracker() {
   // latest list rather than a stale closure.
   const peopleRef = React.useRef(people);
   peopleRef.current = people;
+  const selectedIdRef = React.useRef(selectedId);
+  selectedIdRef.current = selectedId;
 
   const selected = people.find(p => p.id === selectedId) || null;
   // Stored suggestions are re-checked against today's Date history, so one saved
@@ -7035,15 +7216,43 @@ function RelationshipTracker() {
     setChatError('');
   }
 
-  async function refreshCoachRead() {
-    if (!selected) return;
-    setCoachBusy(true);
-    setCoachError('');
+  function setCoachErrorFor(id, msg) {
+    setCoachErrors(e => ({ ...e, [id]: msg }));
+  }
+
+  // "What you want" changed in Settings: it syncs, and every read is checked
+  // against it again.
+  function prefsChanged() {
+    setPrefsVersion(v => v + 1);
+    schedulePush(peopleRef.current);
+  }
+
+  function refreshCoachRead() {
+    if (selected) return runCoachRead(selected.id);
+  }
+
+  // The coaches' first read on someone just added. Runs in the background; her
+  // page shows it arriving. Without an API key it is skipped with a word why.
+  function startFirstRead(id) {
+    if (!Local.get('anthropic-api-key')) {
+      setNotice('Saved. Add your Anthropic API key in Settings to get the coaches\' first read.');
+      return;
+    }
+    runCoachRead(id, { first: true });
+  }
+
+  async function runCoachRead(id, opts) {
+    if (coachBusyRef.current.has(id)) return;
+    const person = peopleRef.current.find(p => p.id === id);
+    if (!person) return;
+    coachBusyRef.current.add(id);
+    setCoachBusyIds(Array.from(coachBusyRef.current));
+    setCoachErrorFor(id, '');
     try {
-      const read = await generateCoachSummary(selected, msg => setCoachError(msg));
+      const read = await generateCoachSummary(person, msg => setCoachErrorFor(id, msg));
       let justEnded = false;
       await persist(peopleRef.current.map(p => {
-        if (p.id !== selected.id) return p;
+        if (p.id !== id) return p;
         const next = { ...p, coachRead: read };
         // Every read keeps its own earlier guess current — but never touches a
         // month he typed in himself. That is what "update the stats on every
@@ -7065,12 +7274,14 @@ function RelationshipTracker() {
         }
         return next;
       }));
-      setCoachError('');
+      setCoachErrorFor(id, '');
       if (justEnded) setNotice('Marked as ended in ' + read.relationshipEnd + ' — change it in Edit if that is wrong.');
+      else if (opts && opts.first && selectedIdRef.current !== id) setNotice('The coaches\' first read on ' + person.name + ' is ready.');
     } catch (e) {
-      setCoachError(friendlyExtractError(e) || 'Could not get a read right now.');
+      setCoachErrorFor(id, friendlyExtractError(e) || 'Could not get a read right now.');
     }
-    setCoachBusy(false);
+    coachBusyRef.current.delete(id);
+    setCoachBusyIds(Array.from(coachBusyRef.current));
   }
 
   // Condense every day not yet done by the model: older long write-ups, days
@@ -7095,7 +7306,7 @@ function RelationshipTracker() {
     if (!selected) return;
     const todo = daysNeedingSummary(selected);
     if (!todo.length) return;
-    setCoachError('');
+    setCoachErrorFor(selected.id, '');
     let done = 0;
     let days = [...(selected.conversationDays || [])];
     for (const day of todo) {
@@ -7182,6 +7393,7 @@ function RelationshipTracker() {
 
   function startAddPerson() {
     setPersonForm(emptyPersonForm);
+    setNewFirstImp(emptyFirstImpressions());
     setPersonEditId('new');
     setShowPersonForm(true);
   }
@@ -7211,6 +7423,8 @@ function RelationshipTracker() {
       relEndSource: personForm.relEnd ? 'manual' : '',
     };
     if (personEditId === 'new') {
+      const missing = firstImpressionsMissing(newFirstImp);
+      if (missing) { setError(missing); return; }
       const dupe = findPersonMatch(peopleRef.current, { name: withSource.name, phone: withSource.phone });
       if (dupe && dupe.kind === 'phone') {
         setError('That phone number is already saved for ' + dupe.person.name + '.');
@@ -7220,9 +7434,15 @@ function RelationshipTracker() {
         ...withSource, stage: 'New match',
         relStart: '', relEnd: '', relType: '', endReason: '', endDate: '', endNotes: '',
         origin: { ...withSource.origin, source: 'manual' },
+        myRead: myReadFromFirstImpressions(newFirstImp),
       });
       await persist([entry, ...peopleRef.current]);
+      setError('');
       if (dupe) setNotice('Added. You already have someone called ' + dupe.person.name + ' — rename one if they are different people.');
+      cancelPersonForm();
+      setSelectedId(entry.id);
+      startFirstRead(entry.id);
+      return;
     } else {
       await persist(people.map(p => p.id === personEditId
         ? { ...p, ...withSource, stageHistory: appendStageHistory(p.stageHistory, withSource.stage, TODAY()) }
@@ -7293,6 +7513,7 @@ function RelationshipTracker() {
 
   async function handleCreateFromImport(record, more) {
     await persist([record, ...peopleRef.current]);
+    startFirstRead(record.id);
     if (!more) {
       setShowProfileImport(false);
       setProfileImportTarget(null);
@@ -7547,8 +7768,11 @@ function RelationshipTracker() {
       stage: 'New match',
       phone: payload.phoneNumbers[0] || '',
       origin,
+      myRead: myReadFromFirstImpressions(extra && extra.firstImpressions),
     });
     await persist([record, ...peopleRef.current]);
+    // Read once the chat itself is saved, so the first read sees it.
+    firstReadAfterChat.current.add(record.id);
     return record.id;
   }
 
@@ -7744,7 +7968,11 @@ function RelationshipTracker() {
           initialFiles={pendingImportFiles && pendingImportFiles.kind === 'chat' ? pendingImportFiles.files : null}
           onConsumedFiles={() => setPendingImportFiles(null)}
           people={people}
-          onCommit={(payload, targetId, date) => commitConversation(payload, targetId, date)}
+          onCommit={async (payload, targetId, date) => {
+            const res = await commitConversation(payload, targetId, date);
+            if (firstReadAfterChat.current.delete(targetId)) startFirstRead(targetId);
+            return res;
+          }}
           onCreatePerson={createPersonForChat}
           knownChannels={knownChannels}
           onClose={(results) => {
@@ -7759,6 +7987,7 @@ function RelationshipTracker() {
       {showSettings && (
         <SettingsModal
           onClose={() => setShowSettings(false)}
+          onPrefsChanged={prefsChanged}
           people={people}
           onImportData={async (imported) => { await persist(imported); }}
           syncState={syncState}
@@ -7930,8 +8159,8 @@ function RelationshipTracker() {
             onResolvePast={resolvePastDate}
             onStepDone={markCoachStepDone}
             onRefresh={refreshCoachRead}
-            coachBusy={coachBusy}
-            coachError={coachError}
+            coachBusy={coachBusyIds.includes(selected.id)}
+            coachError={coachErrors[selected.id] || ''}
             onAddDate={startAddDate}
           />
 
@@ -7978,8 +8207,8 @@ function RelationshipTracker() {
 
           <StatusPanel
             read={selected.coachRead || null}
-            busy={coachBusy}
-            error={coachError}
+            busy={coachBusyIds.includes(selected.id)}
+            error={coachErrors[selected.id] || ''}
             onRefresh={refreshCoachRead}
             onOpenSettings={() => setShowSettings(true)}
             myRead={selected.myRead}
@@ -8003,6 +8232,7 @@ function RelationshipTracker() {
 
           <MyReadCard
             myRead={selected.myRead}
+            person={selected}
             coachRead={selected.coachRead}
             onEdit={() => setShowMyRead(true)}
           />
@@ -8100,12 +8330,14 @@ function RelationshipTracker() {
         {showPersonForm && (
           <PersonFormModal
             form={personForm} setForm={setPersonForm} isNew={personEditId === 'new'}
+            firstImp={newFirstImp} setFirstImp={setNewFirstImp}
             onCancel={cancelPersonForm} onSave={savePersonForm} knownChannels={knownChannels}
           />
         )}
         {showSettings && (
           <SettingsModal
             onClose={() => setShowSettings(false)}
+            onPrefsChanged={prefsChanged}
             people={people}
             onImportData={async (imported) => { await persist(imported); }}
             syncState={syncState}
@@ -8118,7 +8350,6 @@ function RelationshipTracker() {
             onLockChanged={() => setLockVersion(v => v + 1)}
             onRestoreMerge={(ppl) => restoreFromHistory(ppl, 'merge')}
             onRestoreReplace={(ppl) => restoreFromHistory(ppl, 'replace')}
-            onShowChangelog={() => setShowChangelog('all')}
             onShowChangelog={() => setShowChangelog('all')}
             lockVersion={lockVersion}
           />
@@ -8351,7 +8582,7 @@ function RelationshipTracker() {
                           {p.coachRead.vibe}
                         </span>
                       )}
-                      {p.myRead && p.myRead.intention && (
+                      {p.myRead && p.myRead.intention && p.myRead.intention !== Prefs.get().objective && (
                         <span className="text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5">
                           {intentionLabel(p.myRead.intention)}
                         </span>
@@ -8397,6 +8628,7 @@ function RelationshipTracker() {
       {showPersonForm && (
         <PersonFormModal
           form={personForm} setForm={setPersonForm} isNew={personEditId === 'new'}
+          firstImp={newFirstImp} setFirstImp={setNewFirstImp}
           onCancel={cancelPersonForm} onSave={savePersonForm} knownChannels={knownChannels}
         />
       )}
@@ -8595,7 +8827,59 @@ function OriginFields({ origin, onChange, dateMet, onDate, knownChannels, detect
   );
 }
 
-function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels }) {
+// Asked whenever someone is added, so the coaches' first read has something of
+// his to go on. Both ratings are required; what he wants with her is optional
+// and falls back to the default in Settings.
+function FirstImpressionsFields({ value, onChange, inPerson }) {
+  const v = { ...emptyFirstImpressions(), ...(value || {}) };
+  const set = patch => onChange({ ...v, ...patch });
+  const prefs = Prefs.get();
+  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  const [showOwn, setShowOwn] = useState(!!v.intention);
+  const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
+  const seeded = seedInterest(v.physical, v.profile);
+  const row = (key, label, hint) => (
+    <div className="flex items-center justify-between gap-2" data-rating={key}>
+      <div className="min-w-0">
+        <div className="text-sm text-stone-800">{label} <span className="text-red-700">*</span></div>
+        <div className={`text-[11px] ${v[key] ? 'text-stone-400' : 'text-amber-700'}`}>{v[key] ? hint : 'Required'}</div>
+      </div>
+      <StarPicker value={v[key]} onChange={n => set({ [key]: n })} />
+    </div>
+  );
+  return (
+    <div className="border border-stone-200 rounded-md p-3 space-y-2.5 bg-stone-50" data-first-impressions>
+      <div className="text-xs font-semibold text-stone-600 uppercase tracking-wide">Your first impressions</div>
+      {row('physical', 'Physical attraction', inPerson ? 'From meeting her' : 'From her photos')}
+      {row('profile', 'Profile attraction', inPerson ? 'How she came across' : 'Her bio, prompts and what she put across')}
+      {seeded !== null && (
+        <p className="text-[11px] text-stone-500">Your starting interest: {seeded}%. Adjust it any time under Where you stand.</p>
+      )}
+      <div className="pt-1 border-t border-stone-200">
+        <div className="text-xs text-stone-600">
+          What you want: <strong>{def ? def.label : 'not set'}</strong>
+          {def ? ' (your default)' : ' — set a default in Settings'}
+        </div>
+        {!showOwn ? (
+          <button type="button" onClick={() => setShowOwn(true)} className="text-xs underline text-stone-600 mt-1">
+            Something different with her?
+          </button>
+        ) : (
+          <div className="space-y-1.5 mt-1.5">
+            <select value={v.intention} onChange={e => set({ intention: e.target.value })} className={inputCls} aria-label="What you want with her">
+              <option value="">{def ? 'Same as my default' : 'No setting for her'}</option>
+              {INTENTIONS.map(i => <option key={i.key} value={i.key}>{i.label}</option>)}
+            </select>
+            <input value={v.intentionNote} onChange={e => set({ intentionNote: e.target.value })}
+              placeholder="In your own words (optional)" className={inputCls} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels, firstImp, setFirstImp }) {
   return (
     <ModalShell title={isNew ? 'Add person' : 'Edit person'} onCancel={onCancel} onSave={onSave}>
       <ScreenshotImport
@@ -8631,9 +8915,11 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
           onFocus={focusScroll} style={fieldScrollMargin}
           className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
       </Field>
-      {isNew ? (
-        <p className="text-xs text-stone-500">She starts as a <strong>New match</strong>. You move her on from her page.</p>
-      ) : (<>
+      {isNew ? (<>
+        <FirstImpressionsFields value={firstImp} onChange={setFirstImp}
+          inPerson={!!(form.origin && form.origin.how === 'in person')} />
+        <p className="text-xs text-stone-500">She starts as a <strong>New match</strong>, and the coaches give their first read as soon as she is saved.</p>
+      </>) : (<>
       <Field label="Stage" hint="New match = matched, nothing said yet. Crossed paths = met in person, no way to follow up but bumping into her again. Moves to Dating automatically once a date is marked Completed. Friend-zoned = still in your life, romantically closed.">
         <select value={form.stage} onChange={e => setForm(f => ({ ...f, stage: e.target.value }))}
           onFocus={focusScroll} style={fieldScrollMargin}
@@ -9031,9 +9317,10 @@ function Stars({ value, onChange, label }) {
   );
 }
 
-function MyReadCard({ myRead: raw, coachRead, onEdit }) {
+function MyReadCard({ myRead: raw, coachRead, onEdit, person }) {
   const r = { ...emptyMyRead(), ...(raw || {}) };
-  const empty = myReadIsEmpty(r);
+  const objective = effectiveObjective(person || { myRead: r });
+  const empty = myReadIsEmpty(r) && !objective;
   const hers = coachRead && typeof coachRead.interestLevel === 'number' ? coachRead.interestLevel : null;
   const gap = (typeof r.interest === 'number' && hers !== null) ? r.interest - hers : null;
 
@@ -9052,17 +9339,29 @@ function MyReadCard({ myRead: raw, coachRead, onEdit }) {
         </p>
       ) : (
         <div className="space-y-2">
-          {r.intention && (
-            <div className="text-sm">
-              <span className="text-stone-500">Your intention: </span>
-              <span className="font-medium text-stone-900">{intentionLabel(r.intention)}</span>
+          {objective && (
+            <div className="text-sm" data-objective={objective.source}>
+              <span className="text-stone-500">What you want: </span>
+              <span className="font-medium text-stone-900">{objective.label}</span>
+              <span className="text-xs text-stone-400">{objective.source === 'own' ? ' · set for her' : ' · your default'}</span>
+              {objective.note && <div className="text-xs text-stone-600 mt-0.5">{objective.note}</div>}
             </div>
+          )}
+          {(r.attractionPhysical > 0 || r.attractionProfile > 0) ? (
+            <div className="text-sm" data-attraction>
+              <span className="text-stone-500">First impressions: </span>
+              physical {r.attractionPhysical || '–'}/5 · profile {r.attractionProfile || '–'}/5
+            </div>
+          ) : (
+            <p className="text-xs text-amber-700" data-attraction-missing>
+              No attraction ratings yet. Add physical and profile under Edit, and the coaches will use them.
+            </p>
           )}
 
           {typeof r.interest === 'number' && (
             <div>
               <div className="flex items-center justify-between text-[10px] uppercase tracking-wide text-stone-400 mb-1">
-                <span>Your interest</span>
+                <span>Your interest{r.interestSource === 'seeded' ? ' · from your ratings' : ''}</span>
                 <span className="text-stone-700 font-semibold text-sm">{r.interest}%</span>
               </div>
               <div className="h-2 bg-stone-100 rounded-full overflow-hidden">
@@ -9081,7 +9380,7 @@ function MyReadCard({ myRead: raw, coachRead, onEdit }) {
           )}
 
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1">
-            {r.attraction > 0 && <div className="text-sm"><span className="text-stone-500">Attraction: </span>{r.attraction}/5</div>}
+            {r.attraction > 0 && !r.attractionPhysical && !r.attractionProfile && <div className="text-sm"><span className="text-stone-500">Attraction: </span>{r.attraction}/5</div>}
             {r.enjoyment > 0 && <div className="text-sm"><span className="text-stone-500">Her company: </span>{r.enjoyment}/5</div>}
             {r.travel && <div className="text-sm"><span className="text-stone-500">Travel: </span>{r.travel}</div>}
             {r.schedules && <div className="text-sm col-span-2"><span className="text-stone-500">Schedules: </span>{r.schedules}</div>}
@@ -9117,13 +9416,25 @@ function MyReadModal({ myRead, onCancel, onSave }) {
   // Splitting on every keystroke ate spaces and newlines, so the raw text is
   // held as typed and only split when saving.
   const [flagsText, setFlagsText] = useState(() => ((myRead && myRead.flags) || []).join('\n'));
-  const commit = () => onSave({ ...d, flags: flagsText.split('\n').map(t => t.trim()).filter(Boolean) });
+  // Until he moves the interest slider himself, it follows his attraction ratings.
+  const commit = () => onSave(reseedInterest({ ...d, intentionNote: (d.intentionNote || '').trim(), flags: flagsText.split('\n').map(t => t.trim()).filter(Boolean) }));
+  const prefs = Prefs.get();
+  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  const seededNow = d.interestSource !== 'manual' ? seedInterest(d.attractionPhysical, d.attractionProfile) : null;
+  const shownInterest = seededNow !== null ? seededNow : d.interest;
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
 
   return (
     <ModalShell title="Where you stand" onCancel={onCancel} onSave={commit}>
       <Field label="What do you want here?" hint="Be honest — the advice changes completely">
         <div className="space-y-1.5">
+          <button type="button" onClick={() => set('intention', '')} data-use-default
+            className={`w-full text-left border rounded-md px-3 py-2 ${
+              !d.intention ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'
+            }`}>
+            <div className="text-sm font-medium">{def ? 'My default — ' + def.label : 'My default (not set yet)'}</div>
+            <div className="text-xs text-stone-500">{def ? 'What you set in Settings for everyone.' : 'Set what you want from dating in Settings, and it applies to everyone.'}</div>
+          </button>
           {INTENTIONS.map(i => (
             <button key={i.key} type="button" onClick={() => set('intention', i.key)}
               className={`w-full text-left border rounded-md px-3 py-2 ${
@@ -9136,20 +9447,28 @@ function MyReadModal({ myRead, onCancel, onSave }) {
         </div>
       </Field>
 
-      <Field label="Your interest level" hint="0 = indifferent, 100 = all in">
-        <input type="range" min="0" max="100" step="5"
-          value={d.interest === null ? 50 : d.interest}
-          onChange={e => set('interest', Number(e.target.value))}
-          className="w-full" />
-        <div className="text-center text-sm font-semibold text-stone-800">
-          {d.interest === null ? 'Not set — drag to set' : d.interest + '%'}
-        </div>
+      <Field label="In your own words, with her (optional)">
+        <input value={d.intentionNote} onChange={e => set('intentionNote', e.target.value)}
+          onFocus={focusScroll} style={fieldScrollMargin} className={inputCls} />
       </Field>
 
       <div className="space-y-2">
-        <Stars label="Attraction" value={d.attraction} onChange={v => set('attraction', v)} />
+        <Stars label="Physical attraction" value={d.attractionPhysical} onChange={v => set('attractionPhysical', v)} />
+        <Stars label="Profile attraction" value={d.attractionProfile} onChange={v => set('attractionProfile', v)} />
         <Stars label="How much you enjoy her company" value={d.enjoyment} onChange={v => set('enjoyment', v)} />
       </div>
+
+      <Field label="Your interest level" hint={seededNow !== null
+        ? 'Following your attraction ratings. Move it and it stays where you put it.'
+        : '0 = indifferent, 100 = all in'}>
+        <input type="range" min="0" max="100" step="5"
+          value={shownInterest === null ? 50 : shownInterest}
+          onChange={e => setD(x => ({ ...x, interest: Number(e.target.value), interestSource: 'manual' }))}
+          className="w-full" />
+        <div className="text-center text-sm font-semibold text-stone-800">
+          {shownInterest === null ? 'Not set — drag to set' : shownInterest + '%'}
+        </div>
+      </Field>
 
       <Field label="Travel to see her">
         <select value={d.travel} onChange={e => set('travel', e.target.value)} className={inputCls}>
@@ -10610,6 +10929,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
   const [reviewBusy, setReviewBusy] = useState(false);
   const [matchNote, setMatchNote] = useState('');   // why this was (or wasn't) matched to someone already saved
   const [origin, setOrigin] = useState(emptyOrigin());
+  const [firstImp, setFirstImp] = useState(emptyFirstImpressions);
   const [detected, setDetected] = useState({ app: '', faceCheck: 'done' });
   const [showDetails, setShowDetails] = useState(false);
   // Captured when the dialog opens: the parent clears them once the files are taken.
@@ -10626,6 +10946,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
     setProfile(emptyProfile());
     setForm(emptyPersonForm);
     setOrigin(emptyOrigin());
+    setFirstImp(emptyFirstImpressions());
     setDetected({ app: '', faceCheck: 'done' });
     setShowDetails(false);
     setErrMsg('');
@@ -10773,6 +11094,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
       record: newPersonRecord({
         ...form, stage: 'New match',
         origin: { ...origin, source: openedWith.source || 'profile' },
+        myRead: myReadFromFirstImpressions(firstImp),
         profile, photos: trimmed, profilePhotoId: chosenId,
       }),
       more,
@@ -10800,6 +11122,9 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
       return;
     }
     if (!form.name.trim()) { setErrMsg('Name is required.'); return; }
+    const missing = firstImpressionsMissing(firstImp);
+    if (missing) { setErrMsg(missing); return; }
+    setErrMsg('');
     const match = (existingPeople || []).find(p => nameSimilarity(p.name, record.name) >= 0.9);
     if (match) { setDupe({ match, record, more }); return; }
     finish(record, more, null);
@@ -10984,7 +11309,9 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
                     knownChannels={knownChannels}
                     detectedApp={detected.app}
                   />
-                  <p className="text-xs text-stone-500">She's added as a <strong>New match</strong>. You move her on from her page.</p>
+                  <FirstImpressionsFields value={firstImp} onChange={setFirstImp} inPerson={origin.how === 'in person'} />
+                  {errMsg && <p className="text-xs text-red-700" data-first-imp-error>{errMsg}</p>}
+                  <p className="text-xs text-stone-500">She's added as a <strong>New match</strong>, and the coaches give their first read as soon as she is saved.</p>
                 </>
               )}
 
@@ -11101,6 +11428,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
   const [newName, setNewName] = useState('');
   const [newOrigin, setNewOrigin] = useState(emptyOrigin());
   const [newDateMet, setNewDateMet] = useState(TODAY());
+  const [newFirstImp, setNewFirstImp] = useState(emptyFirstImpressions);
   const [matchNote, setMatchNote] = useState('');
   const [dateValue, setDateValue] = useState(TODAY());
   const [results, setResults] = useState([]);
@@ -11121,6 +11449,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
       setNewName(p.contactName || '');
       const app = isDatingApp(p.appName) ? canonicalApp(p.appName) : '';
       setNewOrigin({ ...emptyOrigin(), how: app ? 'app' : '', app });
+      setNewFirstImp(emptyFirstImpressions());
       setNewDateMet(p0First(p));
       setDateValue(/yesterday/i.test(anchorLabel(p.relativeLabels || []).label) ? shiftDate(TODAY(), -1) : TODAY());
       setPhase('review');
@@ -11169,6 +11498,9 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
     let label = '';
     if (mode === 'new') {
       if (!newName.trim()) { setErrMsg('Give her a name first.'); return; }
+      const missing = firstImpressionsMissing(newFirstImp);
+      if (missing) { setErrMsg(missing); return; }
+      setErrMsg('');
       // The default match date came from a preview made before the date
       // question was answered; redo it with his answer unless he changed it.
       let dateMet = newDateMet;
@@ -11178,7 +11510,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
         const range = sessionDateRange(datedSessions(payload.sessions, cap, reanchorMarkers(payload.dateMarkers, cap)));
         if (range) dateMet = payload.matchedDate || range.first;
       }
-      targetId = await onCreatePerson(newName.trim(), payload, { origin: newOrigin, dateMet });
+      targetId = await onCreatePerson(newName.trim(), payload, { origin: newOrigin, dateMet, firstImpressions: newFirstImp });
       label = newName.trim() + ' (new)';
     } else {
       if (!targetId) { setErrMsg('Pick who this chat is with.'); return; }
@@ -11335,7 +11667,8 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
                     knownChannels={knownChannels}
                     detectedApp={isDatingApp(payload.appName) ? payload.appName : ''}
                   />
-                  <p className="text-xs text-stone-500">She's added as a <strong>New match</strong>. You move her on from her page.</p>
+                  <FirstImpressionsFields value={newFirstImp} onChange={setNewFirstImp} inPerson={newOrigin.how === 'in person'} />
+                  <p className="text-xs text-stone-500">She's added as a <strong>New match</strong>, and the coaches give their first read once this chat is saved.</p>
                 </>
               )}
 
@@ -11389,6 +11722,60 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+// What he wants from dating, for everyone. Synced, so every device and every
+// read uses the same answer. Anyone can be given something different on her page.
+function ObjectivePanel({ onChanged }) {
+  const [p, setP] = useState(() => Prefs.get());
+  const [note, setNote] = useState(() => Prefs.get().objectiveNote);
+  const [savedNote, setSavedNote] = useState(false);
+
+  function choose(key) {
+    setP(Prefs.set({ objective: key }));
+    if (onChanged) onChanged();
+  }
+  function saveNote() {
+    if (note.trim() === (p.objectiveNote || '')) return;
+    setP(Prefs.set({ objectiveNote: note.trim() }));
+    setSavedNote(true);
+    setTimeout(() => setSavedNote(false), 1800);
+    if (onChanged) onChanged();
+  }
+
+  return (
+    <div className="mt-6 pt-4 border-t border-stone-200" data-objective-panel>
+      <h4 className="text-sm font-semibold text-stone-700 mb-1">What you want from dating</h4>
+      <p className="text-xs text-stone-500 mb-2">
+        Applies to everyone you add, and the coaches judge every read against it. Change it for one person under
+        Where you stand on her page. Synced to your other devices.
+      </p>
+      <div className="space-y-1.5">
+        {INTENTIONS.filter(i => DEFAULT_OBJECTIVE_KEYS.includes(i.key)).map(i => (
+          <button key={i.key} type="button" onClick={() => choose(i.key)} data-objective-key={i.key}
+            className={`w-full text-left border rounded-md px-3 py-2 ${
+              p.objective === i.key ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'
+            }`}>
+            <div className="text-sm font-medium">{i.label}</div>
+            <div className="text-xs text-stone-500">{i.blurb}</div>
+          </button>
+        ))}
+      </div>
+      <label className="block mt-2">
+        <span className="block text-xs font-medium text-stone-600 mb-1">In your own words (optional)</span>
+        <textarea value={note} onChange={e => setNote(e.target.value)} onBlur={saveNote} rows={2}
+          placeholder="e.g. Someone local, independent, who wants a partner rather than a project"
+          className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
+      </label>
+      <div className="flex items-center justify-end gap-2 mt-1">
+        {savedNote && <span className="text-xs text-emerald-700">Saved</span>}
+        <button type="button" onClick={saveNote} className="text-xs font-medium border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100">Save words</button>
+      </div>
+      {!p.objective && (
+        <p className="text-xs text-amber-700 mt-1">Not set yet. Until it is, the coaches don't know what good looks like for you.</p>
+      )}
     </div>
   );
 }
@@ -12012,7 +12399,7 @@ function InsightsModal({ people, onClose }) {
 
 // ---------- Settings (API key, export/import for backup or moving between devices) ----------
 
-function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync, onDisconnectSync, onSyncNow, onExported, onLockChanged, lockVersion, onRestoreMerge, onRestoreReplace, onShowChangelog, onSetUpEncryption, onUnlockSync }) {
+function SettingsModal({ onClose, onPrefsChanged, people, onImportData, syncState, onConnectSync, onDisconnectSync, onSyncNow, onExported, onLockChanged, lockVersion, onRestoreMerge, onRestoreReplace, onShowChangelog, onSetUpEncryption, onUnlockSync }) {
   const [apiKey, setApiKey] = useState(() => Local.get('anthropic-api-key') || '');
   const [showKey, setShowKey] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -12040,7 +12427,7 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
   async function exportData() {
     setExportBusy(true);
     setExportOutcome('');
-    const blob = { exportedAt: new Date().toISOString(), version: APP_VERSION, build: BUILD_STAMP, people };
+    const blob = { exportedAt: new Date().toISOString(), version: APP_VERSION, build: BUILD_STAMP, people, prefs: Prefs.get() };
     // With encryption on, a backup is sealed with the same passphrase as sync:
     // a file left in Downloads or a cloud drive is as unreadable as the Gist.
     let content, name;
@@ -12101,7 +12488,7 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
       // Don't touch anything yet — show what this file would do first.
       const incoming = people2.map(backfillPerson);
       const preview = mergePeopleLists(people, incoming);
-      setPending({ incoming, preview, exportedAt: parsed.exportedAt || '' });
+      setPending({ incoming, preview, exportedAt: parsed.exportedAt || '', prefs: Array.isArray(parsed) ? null : (parsed.prefs || null) });
       setConfirmReplace(false);
       setLockedBackup(null);
     } catch (err) {
@@ -12121,12 +12508,19 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
     setBackupBusy(false);
   }
 
+  // A backup's "what you want" setting is taken only if it is newer than this device's.
+  function adoptBackupPrefs() {
+    if (pending && Prefs.adopt(pending.prefs) && onPrefsChanged) onPrefsChanged();
+  }
+
   async function doMerge() {
+    adoptBackupPrefs();
     await onImportData(pending.preview.people);
     setPending(null);
   }
 
   async function doReplace() {
+    adoptBackupPrefs();
     await onImportData(pending.incoming);
     setPending(null);
   }
@@ -12242,6 +12636,7 @@ function SettingsModal({ onClose, people, onImportData, syncState, onConnectSync
               <span className="text-[11px] text-stone-400">Version {APP_VERSION} · build {BUILD_STAMP}</span>
               <button onClick={onShowChangelog} className="text-xs text-stone-600 underline">Version history</button>
             </div>
+            <ObjectivePanel onChanged={onPrefsChanged} />
             <CoachPanel />
             <LockPanel key={lockVersion} onChanged={onLockChanged} />
             <SyncPanel
@@ -12698,7 +13093,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-05 16:07 GMT';
+const BUILD_STAMP = '2026-12-05 16:36 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -12995,6 +13390,55 @@ const Sync = {
     SyncKeyStore.clear();
   }
 };
+
+// ---------- What you want from dating (synced, applies to everyone) ----------
+// One default for every entry, set once in Settings. A person can override it.
+// It travels with the synced data (encrypted with everything else), and each
+// copy carries its own updatedAt so the most recent edit wins on any device.
+const Prefs = {
+  KEY: 'rt:prefs',
+  empty() {
+    return {
+      objective: '',
+      objectiveNote: '',
+      updatedAt: ''
+    };
+  },
+  get() {
+    try {
+      const raw = JSON.parse(Local.get(this.KEY) || 'null');
+      if (!raw || typeof raw !== 'object') return this.empty();
+      return {
+        objective: typeof raw.objective === 'string' ? raw.objective : '',
+        objectiveNote: typeof raw.objectiveNote === 'string' ? raw.objectiveNote : '',
+        updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : ''
+      };
+    } catch (e) {
+      return this.empty();
+    }
+  },
+  set(patch) {
+    const next = {
+      ...this.get(),
+      ...patch,
+      updatedAt: new Date().toISOString()
+    };
+    Local.set(this.KEY, JSON.stringify(next));
+    return next;
+  },
+  // A copy from sync or a backup is taken only if it is newer than this one.
+  adopt(remote) {
+    if (!remote || typeof remote !== 'object' || !remote.updatedAt) return false;
+    const mine = this.get();
+    if (mine.updatedAt && mine.updatedAt >= remote.updatedAt) return false;
+    Local.set(this.KEY, JSON.stringify({
+      objective: String(remote.objective || ''),
+      objectiveNote: String(remote.objectiveNote || ''),
+      updatedAt: String(remote.updatedAt)
+    }));
+    return true;
+  }
+};
 async function ghFetch(path, options) {
   const token = Sync.token();
   if (!token) throw new Error('No sync token set');
@@ -13073,6 +13517,7 @@ async function parseSyncContent(content) {
     updatedAt: payload.updatedAt || '',
     device: payload.device || '',
     people: Array.isArray(payload.people) ? payload.people.map(backfillPerson) : [],
+    prefs: payload.prefs && typeof payload.prefs === 'object' ? payload.prefs : null,
     encrypted: isEncryptedEnvelope(parsed)
   };
 }
@@ -13159,6 +13604,7 @@ async function ghPull(hops) {
   try {
     const remote = await parseSyncContent(content);
     if (remote.encrypted && !Sync.encrypted()) Sync.setEncrypted(true);
+    remote.prefsAdopted = Prefs.adopt(remote.prefs);
     return remote;
   } catch (e) {
     if (e.code === 'MOVED' && e.movedTo && n < 2) {
@@ -13207,7 +13653,8 @@ async function ghPush(people) {
   const payload = {
     updatedAt,
     device: deviceLabel(),
-    people
+    people,
+    prefs: Prefs.get()
   };
   let file, content;
   if (Sync.encrypted()) {
@@ -13280,6 +13727,7 @@ async function enableSyncEncryption(passphrase, localPeople, onStep) {
   const text = await readGistFile(current);
   if (text) {
     const remote = await parseSyncContent(text);
+    Prefs.adopt(remote.prefs);
     merged = mergePeopleLists(localPeople, remote.people).people;
   }
   step('Locking your data with your passphrase…');
@@ -13289,7 +13737,8 @@ async function enableSyncEncryption(passphrase, localPeople, onStep) {
   const envelope = await sealData({
     updatedAt,
     device: deviceLabel(),
-    people: merged
+    people: merged,
+    prefs: Prefs.get()
   }, key, salt);
   step('Uploading the encrypted copy…');
   const created = await ghFetch('/gists', {
@@ -13546,6 +13995,8 @@ function readIsStale(person) {
   // Anything added or changed after the read — even an hour later — means the
   // read did not see it.
   if (person.recordChangedAt && person.recordChangedAt > read.generatedAt) return true;
+  // What he wants, or how he rates her, changed since the coaches read it.
+  if (read.inputsKey && read.inputsKey !== coachInputsKey(person)) return true;
   const today = TODAY();
   const dates = (person.dates || []).map(d => d.date).filter(Boolean);
   const past = [lastActivity(person), person.lastContact, ...dates].filter(Boolean).filter(d => d <= today).sort();
@@ -14192,9 +14643,18 @@ function emptyMyRead() {
   return {
     interest: null,
     // 0-100, your side, mirroring hers
+    interestSource: '',
+    // 'seeded' from the attraction ratings until he moves it himself ('manual')
     intention: '',
+    // blank = follow the default in Settings
+    intentionNote: '',
+    // optional, what you want with her specifically
+    attractionPhysical: 0,
+    // 1-5, her looks
+    attractionProfile: 0,
+    // 1-5, what she put across: profile, prompts, or how she came across in person
     attraction: 0,
-    // 1-5
+    // 1-5, the single rating from before v4 — kept, shown only if the two above are blank
     enjoyment: 0,
     // 1-5, how much you like her company
     travel: '',
@@ -14211,7 +14671,103 @@ function intentionLabel(key) {
 }
 function myReadIsEmpty(r) {
   if (!r) return true;
-  return r.interest === null && !r.intention && !r.attraction && !r.enjoyment && !r.travel && !r.schedules && !r.lifeFit && !r.dealbreakers && !r.notes && !(r.flags || []).length;
+  return r.interest === null && !r.intention && !r.intentionNote && !r.attraction && !r.enjoyment && !r.attractionPhysical && !r.attractionProfile && !r.travel && !r.schedules && !r.lifeFit && !r.dealbreakers && !r.notes && !(r.flags || []).length;
+}
+
+// The objectives that make sense as a default for everyone. Friendship and
+// winding down only ever describe one particular person.
+const DEFAULT_OBJECTIVE_KEYS = ['undecided', 'shortterm', 'ongoing_casual', 'open_serious', 'longterm'];
+
+// What he wants with her: his own setting for her if he made one, otherwise the
+// default from Settings.
+function effectiveObjective(person) {
+  const r = {
+    ...emptyMyRead(),
+    ...(person && person.myRead || {})
+  };
+  const prefs = Prefs.get();
+  const own = INTENTIONS.find(i => i.key === r.intention);
+  if (own) return {
+    ...own,
+    note: r.intentionNote || '',
+    source: 'own',
+    defaultNote: prefs.objectiveNote || ''
+  };
+  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  if (def) return {
+    ...def,
+    note: r.intentionNote || '',
+    source: 'default',
+    defaultNote: prefs.objectiveNote || ''
+  };
+  return null;
+}
+
+// His starting interest, from how attracted he is. Looks weigh a little more than
+// the profile at the start, because nothing else is known yet. 1/5 on both is
+// 10%, 3/5 is 50%, 5/5 is 90%, in steps of 5. He can move it at any time, and
+// once he has, the ratings no longer touch it.
+const SEED_PHYSICAL_WEIGHT = 0.6;
+function seedInterest(physical, profile) {
+  const ph = Number(physical) || 0,
+    pr = Number(profile) || 0;
+  if (!ph && !pr) return null;
+  const v = ph && pr ? ph * SEED_PHYSICAL_WEIGHT + pr * (1 - SEED_PHYSICAL_WEIGHT) : ph || pr;
+  return Math.round(((v - 1) / 4 * 80 + 10) / 5) * 5;
+}
+function reseedInterest(r) {
+  if (r.interestSource === 'manual') return r;
+  const seeded = seedInterest(r.attractionPhysical, r.attractionProfile);
+  if (seeded === null) return r;
+  return {
+    ...r,
+    interest: seeded,
+    interestSource: 'seeded'
+  };
+}
+
+// The essentials asked for when anyone is added.
+function emptyFirstImpressions() {
+  return {
+    physical: 0,
+    profile: 0,
+    intention: '',
+    intentionNote: ''
+  };
+}
+function firstImpressionsMissing(fi) {
+  const f = fi || {};
+  if (!f.physical && !f.profile) return 'Rate both kinds of attraction — physical and profile — before saving. The coaches\' first read is built on them.';
+  if (!f.physical) return 'Rate physical attraction before saving.';
+  if (!f.profile) return 'Rate profile attraction before saving.';
+  return '';
+}
+function myReadFromFirstImpressions(fi) {
+  const f = {
+    ...emptyFirstImpressions(),
+    ...(fi || {})
+  };
+  return reseedInterest({
+    ...emptyMyRead(),
+    attractionPhysical: f.physical,
+    attractionProfile: f.profile,
+    intention: f.intention || '',
+    intentionNote: (f.intentionNote || '').trim()
+  });
+}
+
+// What the coaches were told about him and what he wants. A read made before
+// any of it changed is out of date.
+function coachInputsKey(person) {
+  const r = {
+    ...emptyMyRead(),
+    ...(person && person.myRead || {})
+  };
+  const obj = effectiveObjective(person);
+  const text = JSON.stringify([obj ? [obj.key, obj.source, obj.note, obj.defaultNote] : null, r.attractionPhysical, r.attractionProfile, r.attraction, r.enjoyment, r.interest, r.travel, r.schedules, r.lifeFit, r.dealbreakers, r.notes, r.flags || []]);
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = (h * 33 ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36);
 }
 
 // The gap between what she is giving and what you are giving is the whole game.
@@ -17687,7 +18243,7 @@ USE HIS SIDE THROUGHOUT, NOT AS AN AFTERTHOUGHT. Where he has recorded his own i
 - Weigh his logistics answers as part of whether this is worth his time.
 - If he has recorded nothing, say plainly that the read is one-sided without it and point him at "Where you stand".
 
-WHAT HE WANTS DECIDES WHAT GOOD LOOKS LIKE. You may be told his intention. Advice must follow it rather than assuming everyone is chasing a wife:
+WHAT HE WANTS DECIDES WHAT GOOD LOOKS LIKE. You may be told his intention — either his default for everyone or one he set for her, which overrides the default. Advice must follow it rather than assuming everyone is chasing a wife:
 - Seeing what's there — help him find out quickly: get her in front of him and see whether there is anything in the room.
 - Short-term / fun — do not push him toward commitment talk or long-horizon compatibility. Attraction and easy logistics matter; her views on children do not. Be straight about one thing: she is entitled to know it is not going somewhere, and stringing her along is beneath him.
 - Ongoing but casual — protect the rhythm. The risk is drift into an unspoken relationship neither of you chose.
@@ -17705,6 +18261,15 @@ PHYSICAL PROGRESSION, WHERE HE HAS RECORDED IT. He rates each meeting on a five 
 - Fast progression is not the same as high interest. Doc Love's test still applies: does she also make time for him, initiate, and hold arrangements? Where the physical side runs ahead of everything else, say so plainly.
 - Where he has left it blank, say nothing about it. Do not speculate, and never push him toward escalating. He sets the pace he wants.
 - Match it against his stated intention: for something short-term the pace is the point, and for a partner it is one thread among compatibility, availability and how she treats him.
+
+FIRST IMPRESSIONS. He rates two kinds of attraction when he adds someone, each out of 5: PHYSICAL (her looks, from her photos or from meeting her) and PROFILE (what she put across — her bio and prompts, or how she came across if they met in person). Use them from the very first read:
+- They measure HIS appetite, never her interest. A high rating must not raise her interest level.
+- His own starting interest level is worked out from these two ratings until he moves it himself.
+- Physical high, profile low: the question is chemistry in person — get to a short first meeting rather than investing in long texting.
+- Profile high, physical low: be straight with him — a meeting can change it, but if it does not, end it cleanly rather than drifting into a pen pal.
+- Both low: say plainly whether this is worth his time at all, given what he wants.
+- Both high: the risk is over-investing early and making it easy for her; invest in proportion to what she gives back.
+- Often the ratings do not change the move at all. When that is the case, say so in a few words rather than forcing them into the advice.
 
 LOGISTICS ARE PART OF COMPATIBILITY, not an afterthought. Ninety minutes of driving, schedules that never line up, or a life that pulls against his own will kill a promising thing regardless of chemistry — and are worth tolerating for something genuinely good. Weigh what he told you about travel, schedules and fit, and say when the practical picture undermines the romantic one.
 
@@ -17870,14 +18435,22 @@ function buildCoachContext(person, brief) {
     ...emptyMyRead(),
     ...(person.myRead || {})
   };
-  if (!myReadIsEmpty(mine)) {
+  const objective = effectiveObjective(person);
+  if (!myReadIsEmpty(mine) || objective) {
     lines.push('--- YOUR SIDE (you told the app this yourself) ---');
-    if (mine.intention) {
-      const def = INTENTIONS.find(i => i.key === mine.intention);
-      lines.push('Your intention with her: ' + (def ? def.label + ' — ' + def.blurb : mine.intention));
+    if (objective) {
+      lines.push((objective.source === 'own' ? 'What you want with her (set for her specifically): ' : 'What you want from dating (your default for everyone — you have not set anything different for her): ') + objective.label + ' — ' + objective.blurb);
+      if (objective.defaultNote && objective.source === 'default') lines.push('In your own words, what you want from dating: ' + objective.defaultNote);
+      if (objective.note) lines.push('In your own words, what you want with her: ' + objective.note);
     }
-    if (typeof mine.interest === 'number') lines.push('Your own interest level: ' + mine.interest + '/100');
-    if (mine.attraction) lines.push('Attraction: ' + mine.attraction + '/5');
+    if (mine.attractionPhysical || mine.attractionProfile) {
+      lines.push('First impressions — physical attraction: ' + (mine.attractionPhysical ? mine.attractionPhysical + '/5' : 'not rated') + '; profile attraction: ' + (mine.attractionProfile ? mine.attractionProfile + '/5' : 'not rated') + '.');
+    } else if (mine.attraction) {
+      lines.push('Attraction (a single overall rating): ' + mine.attraction + '/5');
+    }
+    if (typeof mine.interest === 'number') {
+      lines.push('Your own interest level: ' + mine.interest + '/100' + (mine.interestSource === 'seeded' ? ' (a starting point worked out from your attraction ratings — you have not adjusted it yet)' : ''));
+    }
     if (mine.enjoyment) lines.push('How much you enjoy her company: ' + mine.enjoyment + '/5');
     if (mine.travel) lines.push('Travel to see her: ' + mine.travel);
     if (mine.schedules) lines.push('Schedules: ' + mine.schedules);
@@ -17886,8 +18459,18 @@ function buildCoachContext(person, brief) {
     (mine.flags || []).forEach(f => lines.push('You have already clocked: ' + f));
     if (mine.notes) lines.push('Your own notes on where you stand: ' + mine.notes);
     lines.push('--- end of your side ---');
+    if (!objective) {
+      lines.push('You have not said what you want — no default in Settings and nothing set for her. Say in one line that the ' + 'advice would be sharper with it, and point him at Settings.');
+    }
   } else {
     lines.push('You have not recorded your own intention or interest level for her. Say plainly in the status that ' + 'you cannot judge whether to invest without knowing what he wants, and ask him to fill in "Where you stand".');
+  }
+
+  // The first read on someone just added has almost nothing to go on — say so,
+  // so it reads her profile and his first impressions rather than inventing a history.
+  const hasHistory = (person.dates || []).length || (person.conversationDays || []).length || (person.contactLog || []).length;
+  if (!person.coachRead && !hasHistory) {
+    lines.push('THIS IS THE OPENING READ: she has just been added. All there is to go on is how it started, her profile ' + 'and your first impressions. Read what her profile tells you about her and about the likely fit with what he wants, ' + 'set her interest level from whatever the start shows (a like from her with a comment is a real signal; a plain match ' + 'is not), and make the next move the opening one. Keep the status short — there is no history to describe.');
   }
   const sig = conversationSignals(person);
   if (sig) {
@@ -17964,6 +18547,7 @@ async function generateCoachSummary(person, onProgress) {
       why: String(x && x.why || '').trim()
     })).filter(x => x.step).slice(0, 3),
     generatedAt: new Date().toISOString(),
+    inputsKey: coachInputsKey(person),
     flags: (Array.isArray(result.flags) ? result.flags : Array.isArray(result.redFlags) ? result.redFlags : []).map(f => ({
       flag: String(f.flag || '').trim(),
       why: String(f.why || '').trim(),
@@ -18098,9 +18682,11 @@ function StatusPanel({
     onClick: onRefresh,
     disabled: busy,
     className: "text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100 disabled:opacity-60"
-  }, busy ? 'Reading…' : read ? 'Refresh' : 'Get a read')), !needsKey && !error && myReadIsEmpty(myRead) && /*#__PURE__*/React.createElement("p", {
+  }, busy ? 'Reading…' : read ? 'Refresh' : 'Get a read')), !needsKey && !error && !effectiveObjective(person || {
+    myRead
+  }) && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-amber-700 mb-2"
-  }, "Fill in \"Where you stand\" below first — without your intention the advice is generic."), needsKey && !error && /*#__PURE__*/React.createElement("p", {
+  }, "Set what you want from dating in Settings — without it the advice is generic."), needsKey && !error && /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-stone-500"
   }, "A read needs an Anthropic API key. It lives on this device only, so each browser you use needs it entered once."), error && /*#__PURE__*/React.createElement("div", {
     className: "text-xs text-red-700"
@@ -18696,12 +19282,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.10.0';
+const APP_VERSION = '4.0.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.0.0',
+  date: '2026-12-05',
+  changes: [['added', 'Adding anyone now asks for two ratings, each out of five: physical attraction and profile attraction. Both are required, whether you add her by hand, from a profile or from a chat. For someone met in person, profile attraction means how she came across'], ['added', 'Your starting interest level is worked out from the two ratings (3 and 3 is 50%, 5 and 5 is 90%; looks count slightly more). It follows the ratings until you move it yourself'], ['added', 'What you want from dating is now set once in Settings and applies to everyone, with your own words if you like. It syncs to your other devices with the rest of your data, encrypted. Anyone can be given something different under Where you stand'], ['added', 'The coaches give their first read as soon as she is saved, built on her profile, how it started, your two ratings and what you want. From a chat import, it runs once the chat is in'], ['changed', 'The coaches are told what the ratings mean: they describe your appetite, not her interest, and often do not change the move at all'], ['changed', 'A read is marked out of date when what you want, your ratings or anything else under Where you stand changes after it'], ['changed', 'Where you stand shows physical and profile attraction in place of the single attraction rating. An older single rating is kept and still shown until you rate both'], ['fixed', 'Leaving out the name when adding from a profile was blocked with no message']]
+}, {
   version: '3.10.0',
   date: '2026-12-05',
   changes: [['changed', 'All advice in Next up now comes from the coaches. Their read gives up to three concrete next steps specific to her, which can include a deliberate "don\'t", each with a short reason, and you tick them off as you go. Steps you have done are passed back so they are not repeated'], ['added', 'Next up says plainly when the coaches\' advice is out of date: anything added after the read, even the same hour (a chat, a date, a write-up), flags it with a Refresh button. With no read yet, it offers to get one'], ['changed', 'The chat summary no longer gives advice. The generic "Next:" lines it used to add (such as "check if she\'s replied and follow up if not") are gone'], ['fixed', 'A new match showed "New match" twice in her header, plus "No dates yet"'], ['fixed', 'The Timeline buttons wrapped onto two lines at larger text sizes. They now read Chat, Date and Write up']]
@@ -19331,6 +19921,7 @@ function RelationshipTracker() {
   const [showPersonForm, setShowPersonForm] = useState(false);
   const [personEditId, setPersonEditId] = useState(null);
   const [personForm, setPersonForm] = useState(emptyPersonForm);
+  const [newFirstImp, setNewFirstImp] = useState(emptyFirstImpressions);
   const [showProfileImport, setShowProfileImport] = useState(false);
   const [profileImportTarget, setProfileImportTarget] = useState(null);
   const [showChatImport, setShowChatImport] = useState(false);
@@ -19363,8 +19954,13 @@ function RelationshipTracker() {
   const [syncConflict, setSyncConflict] = useState(null);
   const pushTimer = React.useRef(null);
   const [contactNote, setContactNote] = useState(null);
-  const [coachBusy, setCoachBusy] = useState(false);
-  const [coachError, setCoachError] = useState('');
+  // Reads can run for several people at once (a batch of new profiles), so
+  // busy and error are kept per person.
+  const [coachBusyIds, setCoachBusyIds] = useState([]);
+  const [coachErrors, setCoachErrors] = useState({});
+  const coachBusyRef = React.useRef(new Set());
+  const firstReadAfterChat = React.useRef(new Set()); // new people from a chat import: read once the chat is in
+  const [prefsVersion, setPrefsVersion] = useState(0);
   const [chatBusy, setChatBusy] = useState(false);
   const [chatError, setChatError] = useState('');
   const [showDateForm, setShowDateForm] = useState(false);
@@ -19475,6 +20071,7 @@ function RelationshipTracker() {
   }
   async function persist(nextIn) {
     const next = stampRecordChanges(peopleRef.current, nextIn);
+    peopleRef.current = next; // so work that follows straight on (a first read) sees it
     setPeople(next);
     try {
       const res = await DataStore.set('people-list', JSON.stringify(next));
@@ -19534,6 +20131,7 @@ function RelationshipTracker() {
     }));
     try {
       const remote = await ghPull();
+      if (remote && remote.prefsAdopted) setPrefsVersion(v => v + 1);
       if (!remote) {
         setSyncState({
           status: 'idle',
@@ -19647,6 +20245,7 @@ function RelationshipTracker() {
     try {
       const info = await ghConnect();
       const remote = await ghPull();
+      if (remote && remote.prefsAdopted) setPrefsVersion(v => v + 1);
       if (remote && remote.people.length && !peopleRef.current.length) {
         setPeople(remote.people);
         await DataStore.set('people-list', JSON.stringify(remote.people));
@@ -19747,6 +20346,8 @@ function RelationshipTracker() {
   // latest list rather than a stale closure.
   const peopleRef = React.useRef(people);
   peopleRef.current = people;
+  const selectedIdRef = React.useRef(selectedId);
+  selectedIdRef.current = selectedId;
   const selected = people.find(p => p.id === selectedId) || null;
   // Stored suggestions are re-checked against today's Date history, so one saved
   // before its date was logged shows as an update (or disappears), never as new.
@@ -19801,15 +20402,46 @@ function RelationshipTracker() {
     } : p));
     setChatError('');
   }
-  async function refreshCoachRead() {
-    if (!selected) return;
-    setCoachBusy(true);
-    setCoachError('');
+  function setCoachErrorFor(id, msg) {
+    setCoachErrors(e => ({
+      ...e,
+      [id]: msg
+    }));
+  }
+
+  // "What you want" changed in Settings: it syncs, and every read is checked
+  // against it again.
+  function prefsChanged() {
+    setPrefsVersion(v => v + 1);
+    schedulePush(peopleRef.current);
+  }
+  function refreshCoachRead() {
+    if (selected) return runCoachRead(selected.id);
+  }
+
+  // The coaches' first read on someone just added. Runs in the background; her
+  // page shows it arriving. Without an API key it is skipped with a word why.
+  function startFirstRead(id) {
+    if (!Local.get('anthropic-api-key')) {
+      setNotice('Saved. Add your Anthropic API key in Settings to get the coaches\' first read.');
+      return;
+    }
+    runCoachRead(id, {
+      first: true
+    });
+  }
+  async function runCoachRead(id, opts) {
+    if (coachBusyRef.current.has(id)) return;
+    const person = peopleRef.current.find(p => p.id === id);
+    if (!person) return;
+    coachBusyRef.current.add(id);
+    setCoachBusyIds(Array.from(coachBusyRef.current));
+    setCoachErrorFor(id, '');
     try {
-      const read = await generateCoachSummary(selected, msg => setCoachError(msg));
+      const read = await generateCoachSummary(person, msg => setCoachErrorFor(id, msg));
       let justEnded = false;
       await persist(peopleRef.current.map(p => {
-        if (p.id !== selected.id) return p;
+        if (p.id !== id) return p;
         const next = {
           ...p,
           coachRead: read
@@ -19834,12 +20466,13 @@ function RelationshipTracker() {
         }
         return next;
       }));
-      setCoachError('');
-      if (justEnded) setNotice('Marked as ended in ' + read.relationshipEnd + ' — change it in Edit if that is wrong.');
+      setCoachErrorFor(id, '');
+      if (justEnded) setNotice('Marked as ended in ' + read.relationshipEnd + ' — change it in Edit if that is wrong.');else if (opts && opts.first && selectedIdRef.current !== id) setNotice('The coaches\' first read on ' + person.name + ' is ready.');
     } catch (e) {
-      setCoachError(friendlyExtractError(e) || 'Could not get a read right now.');
+      setCoachErrorFor(id, friendlyExtractError(e) || 'Could not get a read right now.');
     }
-    setCoachBusy(false);
+    coachBusyRef.current.delete(id);
+    setCoachBusyIds(Array.from(coachBusyRef.current));
   }
 
   // Condense every day not yet done by the model: older long write-ups, days
@@ -19867,7 +20500,7 @@ function RelationshipTracker() {
     if (!selected) return;
     const todo = daysNeedingSummary(selected);
     if (!todo.length) return;
-    setCoachError('');
+    setCoachErrorFor(selected.id, '');
     let done = 0;
     let days = [...(selected.conversationDays || [])];
     for (const day of todo) {
@@ -19968,6 +20601,7 @@ function RelationshipTracker() {
   }
   function startAddPerson() {
     setPersonForm(emptyPersonForm);
+    setNewFirstImp(emptyFirstImpressions());
     setPersonEditId('new');
     setShowPersonForm(true);
   }
@@ -20010,6 +20644,11 @@ function RelationshipTracker() {
       relEndSource: personForm.relEnd ? 'manual' : ''
     };
     if (personEditId === 'new') {
+      const missing = firstImpressionsMissing(newFirstImp);
+      if (missing) {
+        setError(missing);
+        return;
+      }
       const dupe = findPersonMatch(peopleRef.current, {
         name: withSource.name,
         phone: withSource.phone
@@ -20030,10 +20669,16 @@ function RelationshipTracker() {
         origin: {
           ...withSource.origin,
           source: 'manual'
-        }
+        },
+        myRead: myReadFromFirstImpressions(newFirstImp)
       });
       await persist([entry, ...peopleRef.current]);
+      setError('');
       if (dupe) setNotice('Added. You already have someone called ' + dupe.person.name + ' — rename one if they are different people.');
+      cancelPersonForm();
+      setSelectedId(entry.id);
+      startFirstRead(entry.id);
+      return;
     } else {
       await persist(people.map(p => p.id === personEditId ? {
         ...p,
@@ -20107,6 +20752,7 @@ function RelationshipTracker() {
   }
   async function handleCreateFromImport(record, more) {
     await persist([record, ...peopleRef.current]);
+    startFirstRead(record.id);
     if (!more) {
       setShowProfileImport(false);
       setProfileImportTarget(null);
@@ -20369,9 +21015,12 @@ function RelationshipTracker() {
       dateMet: extra && extra.dateMet || payload.matchedDate || '',
       stage: 'New match',
       phone: payload.phoneNumbers[0] || '',
-      origin
+      origin,
+      myRead: myReadFromFirstImpressions(extra && extra.firstImpressions)
     });
     await persist([record, ...peopleRef.current]);
+    // Read once the chat itself is saved, so the first read sees it.
+    firstReadAfterChat.current.add(record.id);
     return record.id;
   }
 
@@ -20599,7 +21248,11 @@ function RelationshipTracker() {
     initialFiles: pendingImportFiles && pendingImportFiles.kind === 'chat' ? pendingImportFiles.files : null,
     onConsumedFiles: () => setPendingImportFiles(null),
     people: people,
-    onCommit: (payload, targetId, date) => commitConversation(payload, targetId, date),
+    onCommit: async (payload, targetId, date) => {
+      const res = await commitConversation(payload, targetId, date);
+      if (firstReadAfterChat.current.delete(targetId)) startFirstRead(targetId);
+      return res;
+    },
     onCreatePerson: createPersonForChat,
     knownChannels: knownChannels,
     onClose: results => {
@@ -20611,6 +21264,7 @@ function RelationshipTracker() {
     onClose: () => setShowInsights(false)
   }), showSettings && /*#__PURE__*/React.createElement(SettingsModal, {
     onClose: () => setShowSettings(false),
+    onPrefsChanged: prefsChanged,
     people: people,
     onImportData: async imported => {
       await persist(imported);
@@ -20772,8 +21426,8 @@ function RelationshipTracker() {
       onResolvePast: resolvePastDate,
       onStepDone: markCoachStepDone,
       onRefresh: refreshCoachRead,
-      coachBusy: coachBusy,
-      coachError: coachError,
+      coachBusy: coachBusyIds.includes(selected.id),
+      coachError: coachErrors[selected.id] || '',
       onAddDate: startAddDate
     }), pendingSuggestions.length > 0 && /*#__PURE__*/React.createElement(DateSuggestions, {
       suggestions: pendingSuggestions,
@@ -20814,8 +21468,8 @@ function RelationshipTracker() {
       dateLabels: labels
     }), /*#__PURE__*/React.createElement(StatusPanel, {
       read: selected.coachRead || null,
-      busy: coachBusy,
-      error: coachError,
+      busy: coachBusyIds.includes(selected.id),
+      error: coachErrors[selected.id] || '',
       onRefresh: refreshCoachRead,
       onOpenSettings: () => setShowSettings(true),
       myRead: selected.myRead,
@@ -20835,6 +21489,7 @@ function RelationshipTracker() {
       })
     }), /*#__PURE__*/React.createElement(MyReadCard, {
       myRead: selected.myRead,
+      person: selected,
       coachRead: selected.coachRead,
       onEdit: () => setShowMyRead(true)
     }), /*#__PURE__*/React.createElement(RelationshipTimeline, {
@@ -20927,11 +21582,14 @@ function RelationshipTracker() {
       form: personForm,
       setForm: setPersonForm,
       isNew: personEditId === 'new',
+      firstImp: newFirstImp,
+      setFirstImp: setNewFirstImp,
       onCancel: cancelPersonForm,
       onSave: savePersonForm,
       knownChannels: knownChannels
     }), showSettings && /*#__PURE__*/React.createElement(SettingsModal, {
       onClose: () => setShowSettings(false),
+      onPrefsChanged: prefsChanged,
       people: people,
       onImportData: async imported => {
         await persist(imported);
@@ -20949,7 +21607,6 @@ function RelationshipTracker() {
       onLockChanged: () => setLockVersion(v => v + 1),
       onRestoreMerge: ppl => restoreFromHistory(ppl, 'merge'),
       onRestoreReplace: ppl => restoreFromHistory(ppl, 'replace'),
-      onShowChangelog: () => setShowChangelog('all'),
       onShowChangelog: () => setShowChangelog('all'),
       lockVersion: lockVersion
     }), showChangelog && /*#__PURE__*/React.createElement(ChangelogModal, {
@@ -21171,7 +21828,7 @@ function RelationshipTracker() {
       className: "flex items-center gap-2 flex-wrap"
     }, p.coachRead.vibe && /*#__PURE__*/React.createElement("span", {
       className: "text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5"
-    }, p.coachRead.vibe), p.myRead && p.myRead.intention && /*#__PURE__*/React.createElement("span", {
+    }, p.coachRead.vibe), p.myRead && p.myRead.intention && p.myRead.intention !== Prefs.get().objective && /*#__PURE__*/React.createElement("span", {
       className: "text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5"
     }, intentionLabel(p.myRead.intention)), (p.coachRead.flags || []).length > 0 && (() => {
       const reds = p.coachRead.flags.filter(f => f.signal === 'red').length;
@@ -21199,6 +21856,8 @@ function RelationshipTracker() {
     form: personForm,
     setForm: setPersonForm,
     isNew: personEditId === 'new',
+    firstImp: newFirstImp,
+    setFirstImp: setNewFirstImp,
     onCancel: cancelPersonForm,
     onSave: savePersonForm,
     knownChannels: knownChannels
@@ -21460,13 +22119,92 @@ function OriginFields({
     className: inputCls
   }));
 }
+
+// Asked whenever someone is added, so the coaches' first read has something of
+// his to go on. Both ratings are required; what he wants with her is optional
+// and falls back to the default in Settings.
+function FirstImpressionsFields({
+  value,
+  onChange,
+  inPerson
+}) {
+  const v = {
+    ...emptyFirstImpressions(),
+    ...(value || {})
+  };
+  const set = patch => onChange({
+    ...v,
+    ...patch
+  });
+  const prefs = Prefs.get();
+  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  const [showOwn, setShowOwn] = useState(!!v.intention);
+  const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
+  const seeded = seedInterest(v.physical, v.profile);
+  const row = (key, label, hint) => /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2",
+    "data-rating": key
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "min-w-0"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-sm text-stone-800"
+  }, label, " ", /*#__PURE__*/React.createElement("span", {
+    className: "text-red-700"
+  }, "*")), /*#__PURE__*/React.createElement("div", {
+    className: `text-[11px] ${v[key] ? 'text-stone-400' : 'text-amber-700'}`
+  }, v[key] ? hint : 'Required')), /*#__PURE__*/React.createElement(StarPicker, {
+    value: v[key],
+    onChange: n => set({
+      [key]: n
+    })
+  }));
+  return /*#__PURE__*/React.createElement("div", {
+    className: "border border-stone-200 rounded-md p-3 space-y-2.5 bg-stone-50",
+    "data-first-impressions": true
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-xs font-semibold text-stone-600 uppercase tracking-wide"
+  }, "Your first impressions"), row('physical', 'Physical attraction', inPerson ? 'From meeting her' : 'From her photos'), row('profile', 'Profile attraction', inPerson ? 'How she came across' : 'Her bio, prompts and what she put across'), seeded !== null && /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] text-stone-500"
+  }, "Your starting interest: ", seeded, "%. Adjust it any time under Where you stand."), /*#__PURE__*/React.createElement("div", {
+    className: "pt-1 border-t border-stone-200"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-xs text-stone-600"
+  }, "What you want: ", /*#__PURE__*/React.createElement("strong", null, def ? def.label : 'not set'), def ? ' (your default)' : ' — set a default in Settings'), !showOwn ? /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => setShowOwn(true),
+    className: "text-xs underline text-stone-600 mt-1"
+  }, "Something different with her?") : /*#__PURE__*/React.createElement("div", {
+    className: "space-y-1.5 mt-1.5"
+  }, /*#__PURE__*/React.createElement("select", {
+    value: v.intention,
+    onChange: e => set({
+      intention: e.target.value
+    }),
+    className: inputCls,
+    "aria-label": "What you want with her"
+  }, /*#__PURE__*/React.createElement("option", {
+    value: ""
+  }, def ? 'Same as my default' : 'No setting for her'), INTENTIONS.map(i => /*#__PURE__*/React.createElement("option", {
+    key: i.key,
+    value: i.key
+  }, i.label))), /*#__PURE__*/React.createElement("input", {
+    value: v.intentionNote,
+    onChange: e => set({
+      intentionNote: e.target.value
+    }),
+    placeholder: "In your own words (optional)",
+    className: inputCls
+  }))));
+}
 function PersonFormModal({
   form,
   setForm,
   isNew,
   onCancel,
   onSave,
-  knownChannels
+  knownChannels,
+  firstImp,
+  setFirstImp
 }) {
   return /*#__PURE__*/React.createElement(ModalShell, {
     title: isNew ? 'Add person' : 'Edit person',
@@ -21533,9 +22271,13 @@ function PersonFormModal({
     onFocus: focusScroll,
     style: fieldScrollMargin,
     className: "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
-  })), isNew ? /*#__PURE__*/React.createElement("p", {
+  })), isNew ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(FirstImpressionsFields, {
+    value: firstImp,
+    onChange: setFirstImp,
+    inPerson: !!(form.origin && form.origin.how === 'in person')
+  }), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500"
-  }, "She starts as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ". You move her on from her page.") : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Field, {
+  }, "She starts as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read as soon as she is saved.")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Field, {
     label: "Stage",
     hint: "New match = matched, nothing said yet. Crossed paths = met in person, no way to follow up but bumping into her again. Moves to Dating automatically once a date is marked Completed. Friend-zoned = still in your life, romantically closed."
   }, /*#__PURE__*/React.createElement("select", {
@@ -22078,13 +22820,17 @@ function Stars({
 function MyReadCard({
   myRead: raw,
   coachRead,
-  onEdit
+  onEdit,
+  person
 }) {
   const r = {
     ...emptyMyRead(),
     ...(raw || {})
   };
-  const empty = myReadIsEmpty(r);
+  const objective = effectiveObjective(person || {
+    myRead: r
+  });
+  const empty = myReadIsEmpty(r) && !objective;
   const hers = coachRead && typeof coachRead.interestLevel === 'number' ? coachRead.interestLevel : null;
   const gap = typeof r.interest === 'number' && hers !== null ? r.interest - hers : null;
   return /*#__PURE__*/React.createElement("div", {
@@ -22102,15 +22848,28 @@ function MyReadCard({
     className: "text-sm text-stone-500"
   }, "The coach knows what she is doing but nothing about what you want. Two minutes here and the advice gets a lot sharper.") : /*#__PURE__*/React.createElement("div", {
     className: "space-y-2"
-  }, r.intention && /*#__PURE__*/React.createElement("div", {
-    className: "text-sm"
+  }, objective && /*#__PURE__*/React.createElement("div", {
+    className: "text-sm",
+    "data-objective": objective.source
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-stone-500"
-  }, "Your intention: "), /*#__PURE__*/React.createElement("span", {
+  }, "What you want: "), /*#__PURE__*/React.createElement("span", {
     className: "font-medium text-stone-900"
-  }, intentionLabel(r.intention))), typeof r.interest === 'number' && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+  }, objective.label), /*#__PURE__*/React.createElement("span", {
+    className: "text-xs text-stone-400"
+  }, objective.source === 'own' ? ' · set for her' : ' · your default'), objective.note && /*#__PURE__*/React.createElement("div", {
+    className: "text-xs text-stone-600 mt-0.5"
+  }, objective.note)), r.attractionPhysical > 0 || r.attractionProfile > 0 ? /*#__PURE__*/React.createElement("div", {
+    className: "text-sm",
+    "data-attraction": true
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-stone-500"
+  }, "First impressions: "), "physical ", r.attractionPhysical || '–', "/5 · profile ", r.attractionProfile || '–', "/5") : /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-amber-700",
+    "data-attraction-missing": true
+  }, "No attraction ratings yet. Add physical and profile under Edit, and the coaches will use them."), typeof r.interest === 'number' && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center justify-between text-[10px] uppercase tracking-wide text-stone-400 mb-1"
-  }, /*#__PURE__*/React.createElement("span", null, "Your interest"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, "Your interest", r.interestSource === 'seeded' ? ' · from your ratings' : ''), /*#__PURE__*/React.createElement("span", {
     className: "text-stone-700 font-semibold text-sm"
   }, r.interest, "%")), /*#__PURE__*/React.createElement("div", {
     className: "h-2 bg-stone-100 rounded-full overflow-hidden"
@@ -22123,7 +22882,7 @@ function MyReadCard({
     className: `text-xs mt-1 ${Math.abs(gap) <= 15 ? 'text-stone-500' : gap > 0 ? 'text-amber-700' : 'text-emerald-700'}`
   }, Math.abs(gap) <= 15 ? 'Roughly level with her ' + hers + '%.' : gap > 0 ? 'You are ' + gap + ' points keener than she is. That is the gap to close by doing less, not more.' : 'She is ' + Math.abs(gap) + ' points keener than you. Worth deciding what you actually want here.')), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-x-3 gap-y-1 pt-1"
-  }, r.attraction > 0 && /*#__PURE__*/React.createElement("div", {
+  }, r.attraction > 0 && !r.attractionPhysical && !r.attractionProfile && /*#__PURE__*/React.createElement("div", {
     className: "text-sm"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-stone-500"
@@ -22174,10 +22933,16 @@ function MyReadModal({
   // Splitting on every keystroke ate spaces and newlines, so the raw text is
   // held as typed and only split when saving.
   const [flagsText, setFlagsText] = useState(() => (myRead && myRead.flags || []).join('\n'));
-  const commit = () => onSave({
+  // Until he moves the interest slider himself, it follows his attraction ratings.
+  const commit = () => onSave(reseedInterest({
     ...d,
+    intentionNote: (d.intentionNote || '').trim(),
     flags: flagsText.split('\n').map(t => t.trim()).filter(Boolean)
-  });
+  }));
+  const prefs = Prefs.get();
+  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  const seededNow = d.interestSource !== 'manual' ? seedInterest(d.attractionPhysical, d.attractionProfile) : null;
+  const shownInterest = seededNow !== null ? seededNow : d.interest;
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
   return /*#__PURE__*/React.createElement(ModalShell, {
     title: "Where you stand",
@@ -22188,7 +22953,16 @@ function MyReadModal({
     hint: "Be honest — the advice changes completely"
   }, /*#__PURE__*/React.createElement("div", {
     className: "space-y-1.5"
-  }, INTENTIONS.map(i => /*#__PURE__*/React.createElement("button", {
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => set('intention', ''),
+    "data-use-default": true,
+    className: `w-full text-left border rounded-md px-3 py-2 ${!d.intention ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-sm font-medium"
+  }, def ? 'My default — ' + def.label : 'My default (not set yet)'), /*#__PURE__*/React.createElement("div", {
+    className: "text-xs text-stone-500"
+  }, def ? 'What you set in Settings for everyone.' : 'Set what you want from dating in Settings, and it applies to everyone.')), INTENTIONS.map(i => /*#__PURE__*/React.createElement("button", {
     key: i.key,
     type: "button",
     onClick: () => set('intention', i.key),
@@ -22198,29 +22972,45 @@ function MyReadModal({
   }, i.label), /*#__PURE__*/React.createElement("div", {
     className: "text-xs text-stone-500"
   }, i.blurb))))), /*#__PURE__*/React.createElement(Field, {
-    label: "Your interest level",
-    hint: "0 = indifferent, 100 = all in"
+    label: "In your own words, with her (optional)"
   }, /*#__PURE__*/React.createElement("input", {
-    type: "range",
-    min: "0",
-    max: "100",
-    step: "5",
-    value: d.interest === null ? 50 : d.interest,
-    onChange: e => set('interest', Number(e.target.value)),
-    className: "w-full"
-  }), /*#__PURE__*/React.createElement("div", {
-    className: "text-center text-sm font-semibold text-stone-800"
-  }, d.interest === null ? 'Not set — drag to set' : d.interest + '%')), /*#__PURE__*/React.createElement("div", {
+    value: d.intentionNote,
+    onChange: e => set('intentionNote', e.target.value),
+    onFocus: focusScroll,
+    style: fieldScrollMargin,
+    className: inputCls
+  })), /*#__PURE__*/React.createElement("div", {
     className: "space-y-2"
   }, /*#__PURE__*/React.createElement(Stars, {
-    label: "Attraction",
-    value: d.attraction,
-    onChange: v => set('attraction', v)
+    label: "Physical attraction",
+    value: d.attractionPhysical,
+    onChange: v => set('attractionPhysical', v)
+  }), /*#__PURE__*/React.createElement(Stars, {
+    label: "Profile attraction",
+    value: d.attractionProfile,
+    onChange: v => set('attractionProfile', v)
   }), /*#__PURE__*/React.createElement(Stars, {
     label: "How much you enjoy her company",
     value: d.enjoyment,
     onChange: v => set('enjoyment', v)
   })), /*#__PURE__*/React.createElement(Field, {
+    label: "Your interest level",
+    hint: seededNow !== null ? 'Following your attraction ratings. Move it and it stays where you put it.' : '0 = indifferent, 100 = all in'
+  }, /*#__PURE__*/React.createElement("input", {
+    type: "range",
+    min: "0",
+    max: "100",
+    step: "5",
+    value: shownInterest === null ? 50 : shownInterest,
+    onChange: e => setD(x => ({
+      ...x,
+      interest: Number(e.target.value),
+      interestSource: 'manual'
+    })),
+    className: "w-full"
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "text-center text-sm font-semibold text-stone-800"
+  }, shownInterest === null ? 'Not set — drag to set' : shownInterest + '%')), /*#__PURE__*/React.createElement(Field, {
     label: "Travel to see her"
   }, /*#__PURE__*/React.createElement("select", {
     value: d.travel,
@@ -24036,6 +24826,7 @@ function ProfileImportModal({
   const [reviewBusy, setReviewBusy] = useState(false);
   const [matchNote, setMatchNote] = useState(''); // why this was (or wasn't) matched to someone already saved
   const [origin, setOrigin] = useState(emptyOrigin());
+  const [firstImp, setFirstImp] = useState(emptyFirstImpressions);
   const [detected, setDetected] = useState({
     app: '',
     faceCheck: 'done'
@@ -24057,6 +24848,7 @@ function ProfileImportModal({
     setProfile(emptyProfile());
     setForm(emptyPersonForm);
     setOrigin(emptyOrigin());
+    setFirstImp(emptyFirstImpressions());
     setDetected({
       app: '',
       faceCheck: 'done'
@@ -24239,6 +25031,7 @@ function ProfileImportModal({
           ...origin,
           source: openedWith.source || 'profile'
         },
+        myRead: myReadFromFirstImpressions(firstImp),
         profile,
         photos: trimmed,
         profilePhotoId: chosenId
@@ -24282,6 +25075,12 @@ function ProfileImportModal({
       setErrMsg('Name is required.');
       return;
     }
+    const missing = firstImpressionsMissing(firstImp);
+    if (missing) {
+      setErrMsg(missing);
+      return;
+    }
+    setErrMsg('');
     const match = (existingPeople || []).find(p => nameSimilarity(p.name, record.name) >= 0.9);
     if (match) {
       setDupe({
@@ -24474,9 +25273,16 @@ function ProfileImportModal({
       })),
       knownChannels: knownChannels,
       detectedApp: detected.app
-    }), /*#__PURE__*/React.createElement("p", {
+    }), /*#__PURE__*/React.createElement(FirstImpressionsFields, {
+      value: firstImp,
+      onChange: setFirstImp,
+      inPerson: origin.how === 'in person'
+    }), errMsg && /*#__PURE__*/React.createElement("p", {
+      className: "text-xs text-red-700",
+      "data-first-imp-error": true
+    }, errMsg), /*#__PURE__*/React.createElement("p", {
       className: "text-xs text-stone-500"
-    }, "She's added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ". You move her on from her page.")), photos.length > 0 && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+    }, "She's added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read as soon as she is saved.")), photos.length > 0 && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
       className: "block text-xs font-medium text-stone-600 mb-1"
     }, "Photos (", kept.length, ") — star sets the profile photo; crop or remove any that aren't right"), kept.length > 0 ? /*#__PURE__*/React.createElement("div", {
       className: "grid grid-cols-3 gap-2"
@@ -24603,6 +25409,7 @@ function ChatImportModal({
   const [newName, setNewName] = useState('');
   const [newOrigin, setNewOrigin] = useState(emptyOrigin());
   const [newDateMet, setNewDateMet] = useState(TODAY());
+  const [newFirstImp, setNewFirstImp] = useState(emptyFirstImpressions);
   const [matchNote, setMatchNote] = useState('');
   const [dateValue, setDateValue] = useState(TODAY());
   const [results, setResults] = useState([]);
@@ -24629,6 +25436,7 @@ function ChatImportModal({
         how: app ? 'app' : '',
         app
       });
+      setNewFirstImp(emptyFirstImpressions());
       setNewDateMet(p0First(p));
       setDateValue(/yesterday/i.test(anchorLabel(p.relativeLabels || []).label) ? shiftDate(TODAY(), -1) : TODAY());
       setPhase('review');
@@ -24677,6 +25485,12 @@ function ChatImportModal({
         setErrMsg('Give her a name first.');
         return;
       }
+      const missing = firstImpressionsMissing(newFirstImp);
+      if (missing) {
+        setErrMsg(missing);
+        return;
+      }
+      setErrMsg('');
       // The default match date came from a preview made before the date
       // question was answered; redo it with his answer unless he changed it.
       let dateMet = newDateMet;
@@ -24688,7 +25502,8 @@ function ChatImportModal({
       }
       targetId = await onCreatePerson(newName.trim(), payload, {
         origin: newOrigin,
-        dateMet
+        dateMet,
+        firstImpressions: newFirstImp
       });
       label = newName.trim() + ' (new)';
     } else {
@@ -24828,9 +25643,13 @@ function ChatImportModal({
     onDate: setNewDateMet,
     knownChannels: knownChannels,
     detectedApp: isDatingApp(payload.appName) ? payload.appName : ''
+  }), /*#__PURE__*/React.createElement(FirstImpressionsFields, {
+    value: newFirstImp,
+    onChange: setNewFirstImp,
+    inPerson: newOrigin.how === 'in person'
   }), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500"
-  }, "She's added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ". You move her on from her page.")), payload.needsDate && (() => {
+  }, "She's added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read once this chat is saved.")), payload.needsDate && (() => {
     const labels = payload.relativeLabels || [];
     const anchor = anchorLabel(labels);
     const capture = captureFromLabel(anchor.label, dateValue);
@@ -24867,6 +25686,72 @@ function ChatImportModal({
   }, /*#__PURE__*/React.createElement(Check, {
     className: "w-4 h-4"
   }), " ", queue.length > 1 && qIndex < queue.length - 1 ? 'Save & next' : 'Save')))));
+}
+
+// What he wants from dating, for everyone. Synced, so every device and every
+// read uses the same answer. Anyone can be given something different on her page.
+function ObjectivePanel({
+  onChanged
+}) {
+  const [p, setP] = useState(() => Prefs.get());
+  const [note, setNote] = useState(() => Prefs.get().objectiveNote);
+  const [savedNote, setSavedNote] = useState(false);
+  function choose(key) {
+    setP(Prefs.set({
+      objective: key
+    }));
+    if (onChanged) onChanged();
+  }
+  function saveNote() {
+    if (note.trim() === (p.objectiveNote || '')) return;
+    setP(Prefs.set({
+      objectiveNote: note.trim()
+    }));
+    setSavedNote(true);
+    setTimeout(() => setSavedNote(false), 1800);
+    if (onChanged) onChanged();
+  }
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mt-6 pt-4 border-t border-stone-200",
+    "data-objective-panel": true
+  }, /*#__PURE__*/React.createElement("h4", {
+    className: "text-sm font-semibold text-stone-700 mb-1"
+  }, "What you want from dating"), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-500 mb-2"
+  }, "Applies to everyone you add, and the coaches judge every read against it. Change it for one person under Where you stand on her page. Synced to your other devices."), /*#__PURE__*/React.createElement("div", {
+    className: "space-y-1.5"
+  }, INTENTIONS.filter(i => DEFAULT_OBJECTIVE_KEYS.includes(i.key)).map(i => /*#__PURE__*/React.createElement("button", {
+    key: i.key,
+    type: "button",
+    onClick: () => choose(i.key),
+    "data-objective-key": i.key,
+    className: `w-full text-left border rounded-md px-3 py-2 ${p.objective === i.key ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-sm font-medium"
+  }, i.label), /*#__PURE__*/React.createElement("div", {
+    className: "text-xs text-stone-500"
+  }, i.blurb)))), /*#__PURE__*/React.createElement("label", {
+    className: "block mt-2"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "block text-xs font-medium text-stone-600 mb-1"
+  }, "In your own words (optional)"), /*#__PURE__*/React.createElement("textarea", {
+    value: note,
+    onChange: e => setNote(e.target.value),
+    onBlur: saveNote,
+    rows: 2,
+    placeholder: "e.g. Someone local, independent, who wants a partner rather than a project",
+    className: "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-end gap-2 mt-1"
+  }, savedNote && /*#__PURE__*/React.createElement("span", {
+    className: "text-xs text-emerald-700"
+  }, "Saved"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: saveNote,
+    className: "text-xs font-medium border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
+  }, "Save words")), !p.objective && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-amber-700 mt-1"
+  }, "Not set yet. Until it is, the coaches don't know what good looks like for you."));
 }
 function CoachPanel({
   onChanged
@@ -25551,6 +26436,7 @@ function InsightsModal({
 
 function SettingsModal({
   onClose,
+  onPrefsChanged,
   people,
   onImportData,
   syncState,
@@ -25594,7 +26480,8 @@ function SettingsModal({
       exportedAt: new Date().toISOString(),
       version: APP_VERSION,
       build: BUILD_STAMP,
-      people
+      people,
+      prefs: Prefs.get()
     };
     // With encryption on, a backup is sealed with the same passphrase as sync:
     // a file left in Downloads or a cloud drive is as unreadable as the Gist.
@@ -25665,7 +26552,8 @@ function SettingsModal({
       setPending({
         incoming,
         preview,
-        exportedAt: parsed.exportedAt || ''
+        exportedAt: parsed.exportedAt || '',
+        prefs: Array.isArray(parsed) ? null : parsed.prefs || null
       });
       setConfirmReplace(false);
       setLockedBackup(null);
@@ -25687,11 +26575,18 @@ function SettingsModal({
     }
     setBackupBusy(false);
   }
+
+  // A backup's "what you want" setting is taken only if it is newer than this device's.
+  function adoptBackupPrefs() {
+    if (pending && Prefs.adopt(pending.prefs) && onPrefsChanged) onPrefsChanged();
+  }
   async function doMerge() {
+    adoptBackupPrefs();
     await onImportData(pending.preview.people);
     setPending(null);
   }
   async function doReplace() {
+    adoptBackupPrefs();
     await onImportData(pending.incoming);
     setPending(null);
   }
@@ -25816,7 +26711,9 @@ function SettingsModal({
   }, "Version ", APP_VERSION, " · build ", BUILD_STAMP), /*#__PURE__*/React.createElement("button", {
     onClick: onShowChangelog,
     className: "text-xs text-stone-600 underline"
-  }, "Version history")), /*#__PURE__*/React.createElement(CoachPanel, null), /*#__PURE__*/React.createElement(LockPanel, {
+  }, "Version history")), /*#__PURE__*/React.createElement(ObjectivePanel, {
+    onChanged: onPrefsChanged
+  }), /*#__PURE__*/React.createElement(CoachPanel, null), /*#__PURE__*/React.createElement(LockPanel, {
     key: lockVersion,
     onChanged: onLockChanged
   }), /*#__PURE__*/React.createElement(SyncPanel, {
