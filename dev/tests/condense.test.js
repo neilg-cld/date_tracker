@@ -72,7 +72,8 @@ const person=(days,extra={})=>({id:'p1',name:'Test Contact',stage:'Talking Stage
   check(s.conversationDays.every(d=>d.condensed==='model'&&d.headline&&d.highlights.length<=3),'every day gets one sentence and at most 3 highlights');
   check(s.conversationDays.every(d=>d.sheShared.length===5&&d.points.length===12),'nothing underneath was deleted');
   check(api.calls.length===1,'8 days condensed in one request ('+api.calls.length+')');
-  check(s.conversationDays[0].followUp==='Ask how the night shifts went'&&/Next: Ask how the night shifts went/.test(u.root().textContent),'a follow-up is kept and shown as "Next:"');
+  check(s.conversationDays.every(d=>!d.followUp)&&!/Next:/.test(u.root().textContent),'the chat record gives no advice: any follow-up the model returns is dropped, no "Next:" lines');
+  check(!/followUp|next steps?/i.test(api.calls[0].replace(/give no advice and no next steps/i,'')),'the condense instructions no longer ask for follow-ups');
 
   // ===== 4. Nothing remembered twice =====
   console.log('no repeats across days');

@@ -23,6 +23,7 @@
 .pr-14{padding-right:3.5rem}.right-2{right:.5rem}.top-2{top:.5rem}
 .z-10{z-index:10}
 .mr-1\.5{margin-right:.375rem}.align-middle{vertical-align:middle}
+.opacity-60{opacity:.6}
 .hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255/var(--tw-text-opacity,1))}.pb-2\.5{padding-bottom:.625rem}
 .pr-2\.5{padding-right:.625rem}
 .ml-1\.5{margin-left:.375rem}
@@ -1273,12 +1274,39 @@ function activityRank(person) {
 function readIsStale(person) {
   const read = person.coachRead;
   if (!read || !read.generatedAt) return false;
+  // Anything added or changed after the read — even an hour later — means the
+  // read did not see it.
+  if (person.recordChangedAt && person.recordChangedAt > read.generatedAt) return true;
   const today = TODAY();
   const dates = (person.dates || []).map(d => d.date).filter(Boolean);
   const past = [lastActivity(person), person.lastContact, ...dates]
     .filter(Boolean).filter(d => d <= today).sort();
   const latest = past.length ? past[past.length - 1] : '';
   return !!latest && latest > String(read.generatedAt).slice(0, 10);
+}
+
+// Stamp each person whose record of what happened changed — dates, chat days,
+// written-up contacts — so a coach read taken before the change is known to be
+// out of date, to the minute. Done centrally so no route can forget it. A
+// follow-up ticked off or a new read does not count as something happening.
+// What happened, not how it is summarised: tidying a day's write-up changes
+// nothing the coaches need to see again.
+function recordSignature(p) {
+  return JSON.stringify([
+    p.dates || [],
+    p.contactLog || [],
+    (p.conversationDays || []).map(d => [d.date, (d.points || []).map(x => x.id)]),
+  ]);
+}
+
+function stampRecordChanges(prev, next) {
+  const before = new Map((prev || []).map(p => [p.id, p]));
+  const now = new Date().toISOString();
+  return (next || []).map(p => {
+    const old = before.get(p.id);
+    if (!old || old === p) return p;
+    return recordSignature(old) !== recordSignature(p) ? { ...p, recordChangedAt: now } : p;
+  });
 }
 
 // How long ago the read was taken, in the same rounded wording used elsewhere
@@ -1460,11 +1488,10 @@ For each day return:
   · a preference that should shape a date (doesn't drink, vegetarian, hates crowds, loves sea swims);
   · a boundary she set, or a clear change in her interest — she started initiating, went quiet, cooled, warmed up.
   Leave out: small talk, compliments, flirting, logistics already settled, things YOU said unless they are a promise you made, and ANYTHING already listed under "Already remembered" — even reworded.
-- "followUp": string or null — one thing worth asking or doing next because of this day ("Ask how the interview went on Thursday"). Null unless there is something real.
-- "resolved": array — any items from "Open follow-ups" below that THIS day's notes show were done or have become moot (the second date got booked, he asked about the interview). Copy each one exactly as given. Empty if none.
+Record only. Give no advice and no next steps — what to do about her is the coaches' job, not this record's.
 
 Respond with ONLY a JSON object, no other text:
-{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null, "resolved": [string]}]}
+{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string]}]}
 Return every date you were given, in the same order. Work only from the notes given. Do not invent anything.`;
 
 function dayNotesForCondense(day) {
@@ -1487,17 +1514,7 @@ function condenseDayLocally(day) {
   const pool = [...(day.agreed || []), ...(day.sheShared || []), ...(day.facts || [])];
   const highlights = [];
   pool.forEach(t => { if (highlights.length < CONDENSE_MAX_HIGHLIGHTS && !highlights.some(h => normaliseMsg(h) === normaliseMsg(t))) highlights.push(t); });
-  return { ...day, headline: sentence, highlights, followUp: day.followUp || '', condensed: 'local' };
-}
-
-// Follow-ups not yet done, newest first. Older than a month is history, not a to-do.
-const FOLLOW_UP_WINDOW_DAYS = 30;
-function openFollowUps(person) {
-  return (person.conversationDays || [])
-    .filter(d => d && d.followUp && !d.followUpDone && d.date && daysBetween(d.date, TODAY()) <= FOLLOW_UP_WINDOW_DAYS)
-    .sort((a, b) => b.date.localeCompare(a.date))
-    .slice(0, 5)
-    .map(d => ({ date: d.date, text: d.followUp }));
+  return { ...day, headline: sentence, highlights, followUp: '', condensed: 'local' };
 }
 
 function dayNeedsCondense(day) {
@@ -1520,12 +1537,8 @@ async function condenseDays(days, dates, personName, onProgress) {
       if (d.date >= chunk[0].date) return;
       (byDate.get(d.date).highlights || []).forEach(h => known.push(h));
     });
-    // Follow-ups still open from earlier days, so a later day can close them.
-    const open = all.filter(d => d.date < chunk[0].date && byDate.get(d.date).followUp && !byDate.get(d.date).followUpDone)
-      .map(d => byDate.get(d.date).followUp);
     const text = 'Conversation with ' + (personName || 'her') + '.\n\n'
       + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '')
-      + (open.length ? 'Open follow-ups:\n' + open.slice(-10).map(k => '- ' + k).join('\n') + '\n\n' : '')
       + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n')
       + '\n\n' + DAY_CONDENSE_PROMPT;
     const res = await callVision([{ type: 'text', text }], 2500);
@@ -1538,18 +1551,7 @@ async function condenseDays(days, dates, personName, onProgress) {
         .filter(x => { const k = normaliseMsg(x); if (seen.has(k)) return false; seen.add(k); return true; })
         .slice(0, CONDENSE_MAX_HIGHLIGHTS);
       const headline = String(r.summary || '').trim() || condenseDayLocally(d).headline;
-      byDate.set(d.date, { ...byDate.get(d.date), headline, highlights, followUp: String(r.followUp || '').trim(), condensed: 'model' });
-      // Close earlier follow-ups this day settled. Matched on the exact text
-      // given, so an invented item can't close anything.
-      const settled = new Set((Array.isArray(r.resolved) ? r.resolved : []).map(x => normaliseMsg(String(x || ''))));
-      if (settled.size) {
-        all.forEach(e => {
-          const cur = byDate.get(e.date);
-          if (e.date < d.date && cur.followUp && !cur.followUpDone && settled.has(normaliseMsg(cur.followUp))) {
-            byDate.set(e.date, { ...cur, followUpDone: true, followUpClosedBy: d.date });
-          }
-        });
-      }
+      byDate.set(d.date, { ...byDate.get(d.date), headline, highlights, followUp: '', condensed: 'model' });
     });
   }
   return all.map(d => byDate.get(d.date));
@@ -1721,6 +1723,10 @@ function mergePerson(a, b) {
   out.dateSuggestions = out.dateSuggestions.filter(x => !out.dismissedDateKeys.includes(x.key));
   out.myRead = mergeMyRead(base.myRead, other.myRead);
   out.origin = mergeOrigin(base.origin, other.origin);
+  // Steps ticked off on either device stay ticked off.
+  out.coachStepsDone = [...(base.coachStepsDone || []), ...(other.coachStepsDone || [])]
+    .filter((d, i, arr) => arr.findIndex(x => normaliseMsg(x.step) === normaliseMsg(d.step)) === i);
+  if (base.recordChangedAt || other.recordChangedAt) out.recordChangedAt = [base.recordChangedAt, other.recordChangedAt].filter(Boolean).sort().slice(-1)[0];
 
   // Keep whichever read was taken later.
   const ga = (a.coachRead && a.coachRead.generatedAt) || '';
@@ -4864,6 +4870,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "dateNotes": array of objects {"date": "YYYY-MM-DD", "read": string} — one entry for each COMPLETED date in the timeline, in date order. "read" is one or two sentences of YOUR interpretation of that particular meeting: what it tells you about her interest level and where things stood after it. Do not repeat your own notes back at you — you wrote them and can read them. Interpret them instead. If you wrote nothing about a date, say what that silence leaves unknown. Empty array if there are no completed dates.
 "coachViews": array of objects {"coach": string, "view": string} — one entry for EACH school named above, in the order given, using that school's own name. "view" is one or two sentences: what that coach would tell him to do here, in that coach's voice and priorities. They should genuinely differ — if two schools would say the same thing, say so plainly in one of them rather than padding. Keep each under 35 words.
 "recommendation": string — 2-4 sentences: the single move he should actually make, having weighed those views against what HE said he wants. Name which view you are leaning on and why, and say what to avoid. If it is over, give the lesson to carry forward instead, and never suggest contacting her. Specific enough to act on today: if it is a message, say what it must do; if it is to wait, say how long; if her interest level is low, say so and tell him plainly to stop investing.
+"nextSteps": array of 0 to 3 objects {"step": string (under 15 words, an instruction he can tick off), "why": string (one short sentence)} — the recommendation broken into the concrete things to do or deliberately not do, in order. Make each specific to HER: name the thing she told him, the plan to confirm, the question to ask, the day to wait until. A deliberate restraint is a valid step when the coaches judge it right ("Don't message again before she replies to your opener"). Never generic busywork such as "check if she has replied" or "keep the conversation going". Must agree with the recommendation. Do not repeat anything listed under "Steps he has already done". Empty if it is over or there is genuinely nothing to do but wait — then say how long in the recommendation.
 }
 Judge only on the facts given. Never invent a message, a date, a place or a feeling. No flattery, no hedging, no therapy-speak. Respond with the JSON object only.`;
 
@@ -4919,6 +4926,8 @@ function buildCoachContext(person, brief) {
   if (person.endNotes) lines.push('Your account of the ending: ' + person.endNotes);
   if (originSummary(person)) lines.push('How it started: ' + originSummary(person));
   else if (person.meetingChannel) lines.push('Met through: ' + person.meetingChannel);
+  const doneSteps = (person.coachStepsDone || []).slice(-8);
+  if (doneSteps.length) lines.push('Steps he has already done: ' + doneSteps.map(d => d.step + ' (' + d.date + ')').join('; '));
   if (person.origin && person.origin.opener) lines.push('Her opening comment: "' + person.origin.opener + '"');
   if (person.dateMet) lines.push('You matched/connected: ' + person.dateMet + ' (' + daysBetween(person.dateMet, TODAY()) + ' days ago)');
   PROFILE_FIELDS.forEach(([k, label]) => { if (p[k]) lines.push(label + ': ' + p[k]); });
@@ -4944,7 +4953,6 @@ function buildCoachContext(person, brief) {
       if (item.kind === 'chat') {
         lines.push('  ' + (item.date || 'undated') + ' MESSAGES — ' + (item.day.headline || item.day.summary || 'no summary'));
         (item.day.highlights || []).forEach(h => lines.push('      worth remembering: ' + h));
-        if (item.day.followUp) lines.push('      follow up: ' + item.day.followUp);
         if (!brief) {
           (item.day.sheShared || []).forEach(f => lines.push('      she told you: ' + f));
           (item.day.iShared || []).forEach(f => lines.push('      you told her: ' + f));
@@ -5104,6 +5112,9 @@ async function generateCoachSummary(person, onProgress) {
       : [],
     status: String(result.status || '').trim(),
     recommendation: String(result.recommendation || '').trim(),
+    nextSteps: (Array.isArray(result.nextSteps) ? result.nextSteps : [])
+      .map(x => ({ step: String((x && x.step) || '').trim(), why: String((x && x.why) || '').trim() }))
+      .filter(x => x.step).slice(0, 3),
     generatedAt: new Date().toISOString(),
     flags: (Array.isArray(result.flags) ? result.flags : (Array.isArray(result.redFlags) ? result.redFlags : []))
       .map(f => ({
@@ -5785,12 +5796,21 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.9.0';
+const APP_VERSION = '3.10.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '3.10.0', date: '2026-12-05', changes: [
+      ['changed', 'All advice in Next up now comes from the coaches. Their read gives up to three concrete next steps specific to her, which can include a deliberate "don\'t", each with a short reason, and you tick them off as you go. Steps you have done are passed back so they are not repeated'],
+      ['added', 'Next up says plainly when the coaches\' advice is out of date: anything added after the read, even the same hour (a chat, a date, a write-up), flags it with a Refresh button. With no read yet, it offers to get one'],
+      ['changed', 'The chat summary no longer gives advice. The generic "Next:" lines it used to add (such as "check if she\'s replied and follow up if not") are gone'],
+      ['fixed', 'A new match showed "New match" twice in her header, plus "No dates yet"'],
+      ['fixed', 'The Timeline buttons wrapped onto two lines at larger text sizes. They now read Chat, Date and Write up'],
+    ],
+  },
   {
     version: '3.9.0', date: '2026-12-05', changes: [
       ['changed', 'Her page is reordered: Next up, then the Timeline, then the coach\'s read, Ask the coaches and your side. Stage history follows, with Profile and Photos folded away at the bottom'],
@@ -6783,7 +6803,8 @@ function RelationshipTracker() {
     setLoading(false);
   }
 
-  async function persist(next) {
+  async function persist(nextIn) {
+    const next = stampRecordChanges(peopleRef.current, nextIn);
     setPeople(next);
     try {
       const res = await DataStore.set('people-list', JSON.stringify(next));
@@ -7531,10 +7552,11 @@ function RelationshipTracker() {
     return record.id;
   }
 
-  async function markFollowUpDone(date) {
+  // A coach step he has done. Kept, so the next read knows not to repeat it.
+  async function markCoachStepDone(step) {
     if (!selected) return;
-    const days = (selected.conversationDays || []).map(d => d.date === date ? { ...d, followUpDone: true } : d);
-    await persist(peopleRef.current.map(p => p.id === selected.id ? { ...p, conversationDays: days } : p));
+    await persist(peopleRef.current.map(p => p.id === selected.id
+      ? { ...p, coachStepsDone: [...(p.coachStepsDone || []), { step, date: TODAY() }].slice(-30) } : p));
   }
 
   function askDeleteDate(d) {
@@ -7815,12 +7837,12 @@ function RelationshipTracker() {
                         </span>
                         {span !== null && <span className="text-stone-500">· {formatSpanDetailed(selected)}</span>}
                         {/* The type only when it says more than the date count beside it. */}
-                        {!['One date', 'Few dates', 'Talking only'].includes(classifyRelationship(selected)) && (
+                        {![selected.stage, 'One date', 'Few dates', 'Talking only'].includes(classifyRelationship(selected)) && (
                           <span className="text-[10px] uppercase tracking-wide bg-stone-100 text-stone-700 rounded-full px-2 py-0.5">
                             {classifyRelationship(selected)}
                           </span>
                         )}
-                        {(() => {
+                        {!(['New match', 'Crossed paths'].includes(selected.stage) && !completedDateCount(selected)) && (() => {
                           const met = completedDateCount(selected);
                           return (
                             <span className={`text-[10px] uppercase tracking-wide rounded-full px-2 py-0.5 ${
@@ -7906,7 +7928,10 @@ function RelationshipTracker() {
             onEditDate={startEditDate}
             onCalendar={(d) => addDateToCalendar(d, 'google')}
             onResolvePast={resolvePastDate}
-            onFollowUpDone={markFollowUpDone}
+            onStepDone={markCoachStepDone}
+            onRefresh={refreshCoachRead}
+            coachBusy={coachBusy}
+            coachError={coachError}
             onAddDate={startAddDate}
           />
 
@@ -10004,17 +10029,17 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
       <div className="grid grid-cols-3 gap-1.5 mb-3" data-timeline-actions>
         <button onClick={() => inputRef.current && inputRef.current.click()} disabled={busy}
           className="flex items-center justify-center gap-1.5 text-sm font-medium text-white bg-stone-900 rounded-md px-2 py-1.5 hover:bg-stone-800 disabled:opacity-60">
-          <Camera className="w-3.5 h-3.5" /> {busy ? 'Reading…' : 'Add chat'}
+          <Camera className="w-3.5 h-3.5 shrink-0" /> <span className="whitespace-nowrap">{busy ? 'Reading…' : 'Chat'}</span>
         </button>
         {onAddDate && (
-          <button onClick={onAddDate}
+          <button onClick={onAddDate} aria-label="Add date"
             className="flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100">
-            <Plus className="w-3.5 h-3.5" /> Add date
+            <Plus className="w-3.5 h-3.5 shrink-0" /> <span className="whitespace-nowrap">Date</span>
           </button>
         )}
-        <button onClick={onAddContact}
+        <button onClick={onAddContact} aria-label="Write up a call or meeting"
           className="flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100">
-          <Pencil className="w-3.5 h-3.5" /> Write up
+          <Pencil className="w-3.5 h-3.5 shrink-0" /> <span className="whitespace-nowrap">Write up</span>
         </button>
       </div>
       <input ref={inputRef} type="file" accept="image/*" multiple className="hidden" onChange={handleFiles} />
@@ -10157,7 +10182,6 @@ function ChatDayCard({ day, isLatest, onOpen }) {
           ))}
         </ul>
       )}
-      {day.followUp && <p className="text-xs text-amber-800 mt-1.5">Next: {day.followUp}</p>}
     </button>
   );
 }
@@ -10221,7 +10245,6 @@ function FullChatScreen({ name, summary, days, openAt, onClose, onDelete, onMove
                   ))}
                 </ul>
               )}
-              {day.followUp && <p className="text-xs text-amber-800 mt-1">Next: {day.followUp}</p>}
               {groups.length > 0 && (
                 <details className="mt-2">
                   <summary className="text-xs text-stone-500 cursor-pointer">All notes from this day</summary>
@@ -10341,14 +10364,71 @@ function ContactNoteModal({ initial, onCancel, onSave, people }) {
 // What needs doing with her, in one place at the top of her page: the next
 // date, past dates still waiting for an answer, and follow-ups from the chat.
 // Each is a tap to act on; nothing here is information for its own sake.
-function NextUpCard({ person, onEditDate, onCalendar, onResolvePast, onFollowUpDone, onAddDate }) {
+// Advice in Next up comes only from the coaches' read. It is never shown as
+// current when something has happened since the read was taken.
+function CoachSteps({ person, onStepDone, onRefresh, busy, error }) {
+  const read = person.coachRead;
+  const stale = readIsStale(person);
+  const done = new Set((person.coachStepsDone || []).map(d => normaliseMsg(d.step)));
+  const steps = read && Array.isArray(read.nextSteps) ? read.nextSteps.filter(x => !done.has(normaliseMsg(x.step))) : [];
+  const move = read && read.recommendation ? (read.recommendation.match(/^[^.!?]*[.!?]/) || [read.recommendation])[0] : '';
+  return (
+    <div className="mt-1" data-coach-steps>
+      <div className="flex items-center justify-between gap-2 mb-1.5">
+        <span className="text-[10px] uppercase tracking-wide text-stone-500">From the coaches</span>
+        {read && read.generatedAt && <span className={`text-[11px] ${stale ? 'text-amber-700 font-medium' : 'text-stone-400'}`}>
+          {stale ? 'Out of date' : 'Read ' + pastDayLabel(String(read.generatedAt).slice(0, 10))}</span>}
+      </div>
+      {!read ? (
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-sm text-stone-500">No read yet, so no advice.</span>
+          <button onClick={onRefresh} disabled={busy}
+            className="text-xs font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0 disabled:opacity-50">
+            {busy ? 'Reading…' : "Get the coaches' read"}
+          </button>
+        </div>
+      ) : (
+        <>
+          {stale && (
+            <div className="flex items-center justify-between gap-2 mb-2 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5" data-stale>
+              <span className="text-xs text-amber-900">Something has happened since this advice. It may no longer fit.</span>
+              <button onClick={onRefresh} disabled={busy}
+                className="text-xs font-medium text-amber-900 underline shrink-0 disabled:opacity-50">{busy ? 'Reading…' : 'Refresh'}</button>
+            </div>
+          )}
+          <div className={stale ? 'opacity-60' : ''}>
+            {move && <p className="text-sm text-stone-800 mb-1.5">{move}</p>}
+            {steps.length > 0 ? (
+              <ul className="space-y-1.5">
+                {steps.map(x => (
+                  <li key={x.step} className="flex items-start gap-2">
+                    <button onClick={() => onStepDone(x.step)} aria-label={'Done: ' + x.step}
+                      className="mt-0.5 w-4 h-4 shrink-0 rounded border border-stone-400 hover:border-stone-900 hover:bg-stone-100" />
+                    <span className="text-sm text-stone-800 min-w-0">{x.step}
+                      {x.why && <span className="block text-xs text-stone-500">{x.why}</span>}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : !read.nextSteps ? (
+              <p className="text-xs text-stone-500">Refresh the read for step-by-step advice.</p>
+            ) : null}
+          </div>
+        </>
+      )}
+      {error && <p className="text-xs text-red-700 mt-1">{error}</p>}
+    </div>
+  );
+}
+
+function NextUpCard({ person, onEditDate, onCalendar, onResolvePast, onStepDone, onRefresh, coachBusy, coachError, onAddDate }) {
   const upcoming = (person.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY())
     .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
   const unresolved = unresolvedDates(person);
-  const follow = openFollowUps(person);
   const quiet = daysQuiet(person);
   const labels = dateLabelsForPerson(person);
-  const nothing = !upcoming.length && !unresolved.length && !follow.length;
+  const nothing = !upcoming.length && !unresolved.length;
+  const over = closureState(person).closed;
   return (
     <div className="bg-white border border-stone-200 rounded-lg p-3 mb-4" data-next-up>
       <h3 className="text-sm font-semibold text-stone-700 mb-2">Next up</h3>
@@ -10381,29 +10461,19 @@ function NextUpCard({ person, onEditDate, onCalendar, onResolvePast, onFollowUpD
         </div>
       ))}
 
-      {follow.length > 0 && (
-        <ul className="space-y-1.5 mb-1" data-follow-ups>
-          {follow.map(f => (
-            <li key={f.date} className="flex items-start gap-2">
-              <button onClick={() => onFollowUpDone(f.date)} aria-label={'Done: ' + f.text}
-                className="mt-0.5 w-4 h-4 shrink-0 rounded border border-stone-400 hover:border-stone-900 hover:bg-stone-100" />
-              <span className="text-sm text-stone-800 min-w-0">
-                {f.text}
-                <span className="text-xs text-stone-400"> · from {pastDayLabel(f.date)}</span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-
       {nothing && (
         <div className="flex items-center justify-between gap-2">
           <span className={`text-sm ${quiet === null ? 'text-stone-500' : quiet >= 21 ? 'text-red-700' : quiet >= 7 ? 'text-amber-700' : 'text-stone-600'}`}>
-            {quiet === null ? 'Nothing logged yet.' : 'Nothing pending. Last contact ' + pastDayLabel(shiftDate(TODAY(), -quiet)) + '.'}
+            {quiet === null ? 'Nothing logged yet.' : 'No date booked. Last contact ' + pastDayLabel(shiftDate(TODAY(), -quiet)) + '.'}
           </span>
-          {person.stage !== 'Ended' && (
-            <button onClick={onAddDate} className="text-xs font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0">Plan a date</button>
+          {!over && (
+            <button onClick={onAddDate} className="text-xs font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0">Add a date</button>
           )}
+        </div>
+      )}
+      {!over && (
+        <div className="mt-3 pt-3 border-t border-stone-100">
+          <CoachSteps person={person} onStepDone={onStepDone} onRefresh={onRefresh} busy={coachBusy} error={coachError} />
         </div>
       )}
     </div>
@@ -12628,7 +12698,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-05 15:49 GMT';
+const BUILD_STAMP = '2026-12-05 16:07 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -13473,11 +13543,36 @@ function activityRank(person) {
 function readIsStale(person) {
   const read = person.coachRead;
   if (!read || !read.generatedAt) return false;
+  // Anything added or changed after the read — even an hour later — means the
+  // read did not see it.
+  if (person.recordChangedAt && person.recordChangedAt > read.generatedAt) return true;
   const today = TODAY();
   const dates = (person.dates || []).map(d => d.date).filter(Boolean);
   const past = [lastActivity(person), person.lastContact, ...dates].filter(Boolean).filter(d => d <= today).sort();
   const latest = past.length ? past[past.length - 1] : '';
   return !!latest && latest > String(read.generatedAt).slice(0, 10);
+}
+
+// Stamp each person whose record of what happened changed — dates, chat days,
+// written-up contacts — so a coach read taken before the change is known to be
+// out of date, to the minute. Done centrally so no route can forget it. A
+// follow-up ticked off or a new read does not count as something happening.
+// What happened, not how it is summarised: tidying a day's write-up changes
+// nothing the coaches need to see again.
+function recordSignature(p) {
+  return JSON.stringify([p.dates || [], p.contactLog || [], (p.conversationDays || []).map(d => [d.date, (d.points || []).map(x => x.id)])]);
+}
+function stampRecordChanges(prev, next) {
+  const before = new Map((prev || []).map(p => [p.id, p]));
+  const now = new Date().toISOString();
+  return (next || []).map(p => {
+    const old = before.get(p.id);
+    if (!old || old === p) return p;
+    return recordSignature(old) !== recordSignature(p) ? {
+      ...p,
+      recordChangedAt: now
+    } : p;
+  });
 }
 
 // How long ago the read was taken, in the same rounded wording used elsewhere
@@ -13720,11 +13815,10 @@ For each day return:
   · a preference that should shape a date (doesn't drink, vegetarian, hates crowds, loves sea swims);
   · a boundary she set, or a clear change in her interest — she started initiating, went quiet, cooled, warmed up.
   Leave out: small talk, compliments, flirting, logistics already settled, things YOU said unless they are a promise you made, and ANYTHING already listed under "Already remembered" — even reworded.
-- "followUp": string or null — one thing worth asking or doing next because of this day ("Ask how the interview went on Thursday"). Null unless there is something real.
-- "resolved": array — any items from "Open follow-ups" below that THIS day's notes show were done or have become moot (the second date got booked, he asked about the interview). Copy each one exactly as given. Empty if none.
+Record only. Give no advice and no next steps — what to do about her is the coaches' job, not this record's.
 
 Respond with ONLY a JSON object, no other text:
-{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string], "followUp": string or null, "resolved": [string]}]}
+{"days": [{"date": "YYYY-MM-DD", "summary": string, "remember": [string]}]}
 Return every date you were given, in the same order. Work only from the notes given. Do not invent anything.`;
 function dayNotesForCondense(day) {
   const lines = [];
@@ -13752,18 +13846,9 @@ function condenseDayLocally(day) {
     ...day,
     headline: sentence,
     highlights,
-    followUp: day.followUp || '',
+    followUp: '',
     condensed: 'local'
   };
-}
-
-// Follow-ups not yet done, newest first. Older than a month is history, not a to-do.
-const FOLLOW_UP_WINDOW_DAYS = 30;
-function openFollowUps(person) {
-  return (person.conversationDays || []).filter(d => d && d.followUp && !d.followUpDone && d.date && daysBetween(d.date, TODAY()) <= FOLLOW_UP_WINDOW_DAYS).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5).map(d => ({
-    date: d.date,
-    text: d.followUp
-  }));
 }
 function dayNeedsCondense(day) {
   if (!day || day.condensed === 'model') return false;
@@ -13785,9 +13870,7 @@ async function condenseDays(days, dates, personName, onProgress) {
       if (d.date >= chunk[0].date) return;
       (byDate.get(d.date).highlights || []).forEach(h => known.push(h));
     });
-    // Follow-ups still open from earlier days, so a later day can close them.
-    const open = all.filter(d => d.date < chunk[0].date && byDate.get(d.date).followUp && !byDate.get(d.date).followUpDone).map(d => byDate.get(d.date).followUp);
-    const text = 'Conversation with ' + (personName || 'her') + '.\n\n' + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '') + (open.length ? 'Open follow-ups:\n' + open.slice(-10).map(k => '- ' + k).join('\n') + '\n\n' : '') + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n') + '\n\n' + DAY_CONDENSE_PROMPT;
+    const text = 'Conversation with ' + (personName || 'her') + '.\n\n' + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '') + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n') + '\n\n' + DAY_CONDENSE_PROMPT;
     const res = await callVision([{
       type: 'text',
       text
@@ -13811,24 +13894,9 @@ async function condenseDays(days, dates, personName, onProgress) {
         ...byDate.get(d.date),
         headline,
         highlights,
-        followUp: String(r.followUp || '').trim(),
+        followUp: '',
         condensed: 'model'
       });
-      // Close earlier follow-ups this day settled. Matched on the exact text
-      // given, so an invented item can't close anything.
-      const settled = new Set((Array.isArray(r.resolved) ? r.resolved : []).map(x => normaliseMsg(String(x || ''))));
-      if (settled.size) {
-        all.forEach(e => {
-          const cur = byDate.get(e.date);
-          if (e.date < d.date && cur.followUp && !cur.followUpDone && settled.has(normaliseMsg(cur.followUp))) {
-            byDate.set(e.date, {
-              ...cur,
-              followUpDone: true,
-              followUpClosedBy: d.date
-            });
-          }
-        });
-      }
     });
   }
   return all.map(d => byDate.get(d.date));
@@ -14031,6 +14099,9 @@ function mergePerson(a, b) {
   out.dateSuggestions = out.dateSuggestions.filter(x => !out.dismissedDateKeys.includes(x.key));
   out.myRead = mergeMyRead(base.myRead, other.myRead);
   out.origin = mergeOrigin(base.origin, other.origin);
+  // Steps ticked off on either device stay ticked off.
+  out.coachStepsDone = [...(base.coachStepsDone || []), ...(other.coachStepsDone || [])].filter((d, i, arr) => arr.findIndex(x => normaliseMsg(x.step) === normaliseMsg(d.step)) === i);
+  if (base.recordChangedAt || other.recordChangedAt) out.recordChangedAt = [base.recordChangedAt, other.recordChangedAt].filter(Boolean).sort().slice(-1)[0];
 
   // Keep whichever read was taken later.
   const ga = a.coachRead && a.coachRead.generatedAt || '';
@@ -17678,6 +17749,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "dateNotes": array of objects {"date": "YYYY-MM-DD", "read": string} — one entry for each COMPLETED date in the timeline, in date order. "read" is one or two sentences of YOUR interpretation of that particular meeting: what it tells you about her interest level and where things stood after it. Do not repeat your own notes back at you — you wrote them and can read them. Interpret them instead. If you wrote nothing about a date, say what that silence leaves unknown. Empty array if there are no completed dates.
 "coachViews": array of objects {"coach": string, "view": string} — one entry for EACH school named above, in the order given, using that school's own name. "view" is one or two sentences: what that coach would tell him to do here, in that coach's voice and priorities. They should genuinely differ — if two schools would say the same thing, say so plainly in one of them rather than padding. Keep each under 35 words.
 "recommendation": string — 2-4 sentences: the single move he should actually make, having weighed those views against what HE said he wants. Name which view you are leaning on and why, and say what to avoid. If it is over, give the lesson to carry forward instead, and never suggest contacting her. Specific enough to act on today: if it is a message, say what it must do; if it is to wait, say how long; if her interest level is low, say so and tell him plainly to stop investing.
+"nextSteps": array of 0 to 3 objects {"step": string (under 15 words, an instruction he can tick off), "why": string (one short sentence)} — the recommendation broken into the concrete things to do or deliberately not do, in order. Make each specific to HER: name the thing she told him, the plan to confirm, the question to ask, the day to wait until. A deliberate restraint is a valid step when the coaches judge it right ("Don't message again before she replies to your opener"). Never generic busywork such as "check if she has replied" or "keep the conversation going". Must agree with the recommendation. Do not repeat anything listed under "Steps he has already done". Empty if it is over or there is genuinely nothing to do but wait — then say how long in the recommendation.
 }
 Judge only on the facts given. Never invent a message, a date, a place or a feeling. No flattery, no hedging, no therapy-speak. Respond with the JSON object only.`;
 
@@ -17731,6 +17803,8 @@ function buildCoachContext(person, brief) {
   if (person.endReason) lines.push('How it ended: ' + person.endReason);
   if (person.endNotes) lines.push('Your account of the ending: ' + person.endNotes);
   if (originSummary(person)) lines.push('How it started: ' + originSummary(person));else if (person.meetingChannel) lines.push('Met through: ' + person.meetingChannel);
+  const doneSteps = (person.coachStepsDone || []).slice(-8);
+  if (doneSteps.length) lines.push('Steps he has already done: ' + doneSteps.map(d => d.step + ' (' + d.date + ')').join('; '));
   if (person.origin && person.origin.opener) lines.push('Her opening comment: "' + person.origin.opener + '"');
   if (person.dateMet) lines.push('You matched/connected: ' + person.dateMet + ' (' + daysBetween(person.dateMet, TODAY()) + ' days ago)');
   PROFILE_FIELDS.forEach(([k, label]) => {
@@ -17754,7 +17828,6 @@ function buildCoachContext(person, brief) {
       if (item.kind === 'chat') {
         lines.push('  ' + (item.date || 'undated') + ' MESSAGES — ' + (item.day.headline || item.day.summary || 'no summary'));
         (item.day.highlights || []).forEach(h => lines.push('      worth remembering: ' + h));
-        if (item.day.followUp) lines.push('      follow up: ' + item.day.followUp);
         if (!brief) {
           (item.day.sheShared || []).forEach(f => lines.push('      she told you: ' + f));
           (item.day.iShared || []).forEach(f => lines.push('      you told her: ' + f));
@@ -17886,6 +17959,10 @@ async function generateCoachSummary(person, onProgress) {
     })).filter(v => v.coach && v.view) : [],
     status: String(result.status || '').trim(),
     recommendation: String(result.recommendation || '').trim(),
+    nextSteps: (Array.isArray(result.nextSteps) ? result.nextSteps : []).map(x => ({
+      step: String(x && x.step || '').trim(),
+      why: String(x && x.why || '').trim()
+    })).filter(x => x.step).slice(0, 3),
     generatedAt: new Date().toISOString(),
     flags: (Array.isArray(result.flags) ? result.flags : Array.isArray(result.redFlags) ? result.redFlags : []).map(f => ({
       flag: String(f.flag || '').trim(),
@@ -18619,12 +18696,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '3.9.0';
+const APP_VERSION = '3.10.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '3.10.0',
+  date: '2026-12-05',
+  changes: [['changed', 'All advice in Next up now comes from the coaches. Their read gives up to three concrete next steps specific to her, which can include a deliberate "don\'t", each with a short reason, and you tick them off as you go. Steps you have done are passed back so they are not repeated'], ['added', 'Next up says plainly when the coaches\' advice is out of date: anything added after the read, even the same hour (a chat, a date, a write-up), flags it with a Refresh button. With no read yet, it offers to get one'], ['changed', 'The chat summary no longer gives advice. The generic "Next:" lines it used to add (such as "check if she\'s replied and follow up if not") are gone'], ['fixed', 'A new match showed "New match" twice in her header, plus "No dates yet"'], ['fixed', 'The Timeline buttons wrapped onto two lines at larger text sizes. They now read Chat, Date and Write up']]
+}, {
   version: '3.9.0',
   date: '2026-12-05',
   changes: [['changed', 'Her page is reordered: Next up, then the Timeline, then the coach\'s read, Ask the coaches and your side. Stage history follows, with Profile and Photos folded away at the bottom'], ['added', 'Next up: the next date with Add to calendar, any past date waiting for "Did it happen?", and the open follow-ups from her chats, each with a box to tick off. With nothing pending it shows when you last spoke and offers to plan a date'], ['added', 'Follow-ups close themselves when a later chat shows they were done (the second date got booked, you asked about the interview)'], ['changed', 'Date history is now part of the Timeline: each date card shows its number (1st date, 2nd date), the venues, your written account, and can be edited or deleted there. Add chat, Add date and Write up sit in one row at the top of the Timeline'], ['changed', '"Where this stands" is now "Coach\'s read" and "Where you stand" is now "Your side", so the two are not confused'], ['fixed', 'The header showed the date count twice ("One date" and "1 date"), date cards said "1st date" twice, and several dates appeared as 2026-11-08. Dates are written one way everywhere now'], ['fixed', 'A past date nobody had confirmed took a number, so the next date could be called the 3rd when it was the 2nd. It also showed as "booked"; it now asks whether it happened']]
@@ -19392,7 +19473,8 @@ function RelationshipTracker() {
     }
     setLoading(false);
   }
-  async function persist(next) {
+  async function persist(nextIn) {
+    const next = stampRecordChanges(peopleRef.current, nextIn);
     setPeople(next);
     try {
       const res = await DataStore.set('people-list', JSON.stringify(next));
@@ -20292,15 +20374,16 @@ function RelationshipTracker() {
     await persist([record, ...peopleRef.current]);
     return record.id;
   }
-  async function markFollowUpDone(date) {
+
+  // A coach step he has done. Kept, so the next read knows not to repeat it.
+  async function markCoachStepDone(step) {
     if (!selected) return;
-    const days = (selected.conversationDays || []).map(d => d.date === date ? {
-      ...d,
-      followUpDone: true
-    } : d);
     await persist(peopleRef.current.map(p => p.id === selected.id ? {
       ...p,
-      conversationDays: days
+      coachStepsDone: [...(p.coachStepsDone || []), {
+        step,
+        date: TODAY()
+      }].slice(-30)
     } : p));
   }
   function askDeleteDate(d) {
@@ -20613,9 +20696,9 @@ function RelationshipTracker() {
         className: "font-medium text-stone-800"
       }, fmt(start), " – ", end ? fmt(end) : 'now'), span !== null && /*#__PURE__*/React.createElement("span", {
         className: "text-stone-500"
-      }, "· ", formatSpanDetailed(selected)), !['One date', 'Few dates', 'Talking only'].includes(classifyRelationship(selected)) && /*#__PURE__*/React.createElement("span", {
+      }, "· ", formatSpanDetailed(selected)), ![selected.stage, 'One date', 'Few dates', 'Talking only'].includes(classifyRelationship(selected)) && /*#__PURE__*/React.createElement("span", {
         className: "text-[10px] uppercase tracking-wide bg-stone-100 text-stone-700 rounded-full px-2 py-0.5"
-      }, classifyRelationship(selected)), (() => {
+      }, classifyRelationship(selected)), !(['New match', 'Crossed paths'].includes(selected.stage) && !completedDateCount(selected)) && (() => {
         const met = completedDateCount(selected);
         return /*#__PURE__*/React.createElement("span", {
           className: `text-[10px] uppercase tracking-wide rounded-full px-2 py-0.5 ${met ? 'bg-emerald-50 text-emerald-800' : 'bg-stone-100 text-stone-500'}`
@@ -20687,7 +20770,10 @@ function RelationshipTracker() {
       onEditDate: startEditDate,
       onCalendar: d => addDateToCalendar(d, 'google'),
       onResolvePast: resolvePastDate,
-      onFollowUpDone: markFollowUpDone,
+      onStepDone: markCoachStepDone,
+      onRefresh: refreshCoachRead,
+      coachBusy: coachBusy,
+      coachError: coachError,
       onAddDate: startAddDate
     }), pendingSuggestions.length > 0 && /*#__PURE__*/React.createElement(DateSuggestions, {
       suggestions: pendingSuggestions,
@@ -23250,18 +23336,26 @@ function ConversationSection({
     disabled: busy,
     className: "flex items-center justify-center gap-1.5 text-sm font-medium text-white bg-stone-900 rounded-md px-2 py-1.5 hover:bg-stone-800 disabled:opacity-60"
   }, /*#__PURE__*/React.createElement(Camera, {
-    className: "w-3.5 h-3.5"
-  }), " ", busy ? 'Reading…' : 'Add chat'), onAddDate && /*#__PURE__*/React.createElement("button", {
+    className: "w-3.5 h-3.5 shrink-0"
+  }), " ", /*#__PURE__*/React.createElement("span", {
+    className: "whitespace-nowrap"
+  }, busy ? 'Reading…' : 'Chat')), onAddDate && /*#__PURE__*/React.createElement("button", {
     onClick: onAddDate,
+    "aria-label": "Add date",
     className: "flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100"
   }, /*#__PURE__*/React.createElement(Plus, {
-    className: "w-3.5 h-3.5"
-  }), " Add date"), /*#__PURE__*/React.createElement("button", {
+    className: "w-3.5 h-3.5 shrink-0"
+  }), " ", /*#__PURE__*/React.createElement("span", {
+    className: "whitespace-nowrap"
+  }, "Date")), /*#__PURE__*/React.createElement("button", {
     onClick: onAddContact,
+    "aria-label": "Write up a call or meeting",
     className: "flex items-center justify-center gap-1.5 text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1.5 hover:bg-stone-100"
   }, /*#__PURE__*/React.createElement(Pencil, {
-    className: "w-3.5 h-3.5"
-  }), " Write up")), /*#__PURE__*/React.createElement("input", {
+    className: "w-3.5 h-3.5 shrink-0"
+  }), " ", /*#__PURE__*/React.createElement("span", {
+    className: "whitespace-nowrap"
+  }, "Write up"))), /*#__PURE__*/React.createElement("input", {
     ref: inputRef,
     type: "file",
     accept: "image/*",
@@ -23394,9 +23488,7 @@ function ChatDayCard({
     className: "text-xs text-stone-600 flex gap-1.5"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-emerald-700 shrink-0"
-  }, "·"), /*#__PURE__*/React.createElement("span", null, h)))), day.followUp && /*#__PURE__*/React.createElement("p", {
-    className: "text-xs text-amber-800 mt-1.5"
-  }, "Next: ", day.followUp));
+  }, "·"), /*#__PURE__*/React.createElement("span", null, h)))));
 }
 
 // Everything the chat import kept, day by day, newest first: the full notes,
@@ -23494,9 +23586,7 @@ function FullChatScreen({
       className: "text-sm text-stone-700 flex gap-1.5"
     }, /*#__PURE__*/React.createElement("span", {
       className: "text-emerald-700 shrink-0"
-    }, "·"), /*#__PURE__*/React.createElement("span", null, h)))), day.followUp && /*#__PURE__*/React.createElement("p", {
-      className: "text-xs text-amber-800 mt-1"
-    }, "Next: ", day.followUp), groups.length > 0 && /*#__PURE__*/React.createElement("details", {
+    }, "·"), /*#__PURE__*/React.createElement("span", null, h)))), groups.length > 0 && /*#__PURE__*/React.createElement("details", {
       className: "mt-2"
     }, /*#__PURE__*/React.createElement("summary", {
       className: "text-xs text-stone-500 cursor-pointer"
@@ -23647,20 +23737,86 @@ function ContactNoteModal({
 // What needs doing with her, in one place at the top of her page: the next
 // date, past dates still waiting for an answer, and follow-ups from the chat.
 // Each is a tap to act on; nothing here is information for its own sake.
+// Advice in Next up comes only from the coaches' read. It is never shown as
+// current when something has happened since the read was taken.
+function CoachSteps({
+  person,
+  onStepDone,
+  onRefresh,
+  busy,
+  error
+}) {
+  const read = person.coachRead;
+  const stale = readIsStale(person);
+  const done = new Set((person.coachStepsDone || []).map(d => normaliseMsg(d.step)));
+  const steps = read && Array.isArray(read.nextSteps) ? read.nextSteps.filter(x => !done.has(normaliseMsg(x.step))) : [];
+  const move = read && read.recommendation ? (read.recommendation.match(/^[^.!?]*[.!?]/) || [read.recommendation])[0] : '';
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mt-1",
+    "data-coach-steps": true
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2 mb-1.5"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-[10px] uppercase tracking-wide text-stone-500"
+  }, "From the coaches"), read && read.generatedAt && /*#__PURE__*/React.createElement("span", {
+    className: `text-[11px] ${stale ? 'text-amber-700 font-medium' : 'text-stone-400'}`
+  }, stale ? 'Out of date' : 'Read ' + pastDayLabel(String(read.generatedAt).slice(0, 10)))), !read ? /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-sm text-stone-500"
+  }, "No read yet, so no advice."), /*#__PURE__*/React.createElement("button", {
+    onClick: onRefresh,
+    disabled: busy,
+    className: "text-xs font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0 disabled:opacity-50"
+  }, busy ? 'Reading…' : "Get the coaches' read")) : /*#__PURE__*/React.createElement(React.Fragment, null, stale && /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2 mb-2 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5",
+    "data-stale": true
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs text-amber-900"
+  }, "Something has happened since this advice. It may no longer fit."), /*#__PURE__*/React.createElement("button", {
+    onClick: onRefresh,
+    disabled: busy,
+    className: "text-xs font-medium text-amber-900 underline shrink-0 disabled:opacity-50"
+  }, busy ? 'Reading…' : 'Refresh')), /*#__PURE__*/React.createElement("div", {
+    className: stale ? 'opacity-60' : ''
+  }, move && /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-stone-800 mb-1.5"
+  }, move), steps.length > 0 ? /*#__PURE__*/React.createElement("ul", {
+    className: "space-y-1.5"
+  }, steps.map(x => /*#__PURE__*/React.createElement("li", {
+    key: x.step,
+    className: "flex items-start gap-2"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => onStepDone(x.step),
+    "aria-label": 'Done: ' + x.step,
+    className: "mt-0.5 w-4 h-4 shrink-0 rounded border border-stone-400 hover:border-stone-900 hover:bg-stone-100"
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "text-sm text-stone-800 min-w-0"
+  }, x.step, x.why && /*#__PURE__*/React.createElement("span", {
+    className: "block text-xs text-stone-500"
+  }, x.why))))) : !read.nextSteps ? /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-500"
+  }, "Refresh the read for step-by-step advice.") : null)), error && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-red-700 mt-1"
+  }, error));
+}
 function NextUpCard({
   person,
   onEditDate,
   onCalendar,
   onResolvePast,
-  onFollowUpDone,
+  onStepDone,
+  onRefresh,
+  coachBusy,
+  coachError,
   onAddDate
 }) {
   const upcoming = (person.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY()).sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
   const unresolved = unresolvedDates(person);
-  const follow = openFollowUps(person);
   const quiet = daysQuiet(person);
   const labels = dateLabelsForPerson(person);
-  const nothing = !upcoming.length && !unresolved.length && !follow.length;
+  const nothing = !upcoming.length && !unresolved.length;
+  const over = closureState(person).closed;
   return /*#__PURE__*/React.createElement("div", {
     className: "bg-white border border-stone-200 rounded-lg p-3 mb-4",
     "data-next-up": true
@@ -23700,28 +23856,22 @@ function NextUpCard({
   }, "Yes, write it up"), /*#__PURE__*/React.createElement("button", {
     onClick: () => onResolvePast(d, 'Cancelled'),
     className: "text-xs border border-amber-300 text-amber-900 rounded px-2 py-1"
-  }, "No")))), follow.length > 0 && /*#__PURE__*/React.createElement("ul", {
-    className: "space-y-1.5 mb-1",
-    "data-follow-ups": true
-  }, follow.map(f => /*#__PURE__*/React.createElement("li", {
-    key: f.date,
-    className: "flex items-start gap-2"
-  }, /*#__PURE__*/React.createElement("button", {
-    onClick: () => onFollowUpDone(f.date),
-    "aria-label": 'Done: ' + f.text,
-    className: "mt-0.5 w-4 h-4 shrink-0 rounded border border-stone-400 hover:border-stone-900 hover:bg-stone-100"
-  }), /*#__PURE__*/React.createElement("span", {
-    className: "text-sm text-stone-800 min-w-0"
-  }, f.text, /*#__PURE__*/React.createElement("span", {
-    className: "text-xs text-stone-400"
-  }, " · from ", pastDayLabel(f.date)))))), nothing && /*#__PURE__*/React.createElement("div", {
+  }, "No")))), nothing && /*#__PURE__*/React.createElement("div", {
     className: "flex items-center justify-between gap-2"
   }, /*#__PURE__*/React.createElement("span", {
     className: `text-sm ${quiet === null ? 'text-stone-500' : quiet >= 21 ? 'text-red-700' : quiet >= 7 ? 'text-amber-700' : 'text-stone-600'}`
-  }, quiet === null ? 'Nothing logged yet.' : 'Nothing pending. Last contact ' + pastDayLabel(shiftDate(TODAY(), -quiet)) + '.'), person.stage !== 'Ended' && /*#__PURE__*/React.createElement("button", {
+  }, quiet === null ? 'Nothing logged yet.' : 'No date booked. Last contact ' + pastDayLabel(shiftDate(TODAY(), -quiet)) + '.'), !over && /*#__PURE__*/React.createElement("button", {
     onClick: onAddDate,
     className: "text-xs font-medium text-stone-700 border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0"
-  }, "Plan a date")));
+  }, "Add a date")), !over && /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 pt-3 border-t border-stone-100"
+  }, /*#__PURE__*/React.createElement(CoachSteps, {
+    person: person,
+    onStepDone: onStepDone,
+    onRefresh: onRefresh,
+    busy: coachBusy,
+    error: coachError
+  })));
 }
 
 // A section folded to one line until opened — for things looked at now and then.
