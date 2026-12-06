@@ -16,7 +16,7 @@ function makeProfile(hueShift=0){const cv=createCanvas(W,H),g=cv.getContext('2d'
   text(g,48,2260-0,600,1);photo(g,...truth.D,90+hueShift,false);text(g,48,2920,700,1);
   return {buf:cv.toBuffer('image/png'),truth};}
 // ---------- the mocked Anthropic API ----------
-function mkApi(truth,{verify='ok',appName='Hinge'}={}){
+function mkApi(truth,{verify='ok',appName='Hinge',appEvidence='"Most Compatible" banner'}={}){
   const calls={extract:0,scan:0,verify:0,coach:0,coachPrompts:[]};let plans=null;
   const reply=(obj,status=200)=>({ok:status===200,status,json:async()=>status===200?{content:[{type:'text',text:JSON.stringify(obj)}],stop_reason:'end_turn'}:obj});
   async function fetch(w,url,init){
@@ -24,7 +24,7 @@ function mkApi(truth,{verify='ok',appName='Hinge'}={}){
     if(/PANELS of ONE tall scrolling screenshot of a dating app profile/.test(prompt)){
       calls.extract++;const nums=blocks.filter(b=>b.type==='text').map(b=>(b.text.match(/^Panel (\d+) of/)||[])[1]).filter(Boolean).map(Number);
       const first=calls.extract===1;
-      return reply({panelsRead:nums,name:'Sinead',age:'41',location:'Dublin',hometown:'Dublin',jobTitle:'Architect',bio:'Hiking, sea swims and good coffee.',app:appName,sheLikedFirst:first,likeComment:first?'Love the hiking photo':null,
+      return reply({panelsRead:nums,name:'Sinead',age:'41',location:'Dublin',hometown:'Dublin',jobTitle:'Architect',bio:'Hiking, sea swims and good coffee.',app:appName,appEvidence:appName?appEvidence:null,sheLikedFirst:first,likeComment:first?'Love the hiking photo':null,
         prompts:[{question:"I'm looking for",answer:first?"someone kind and fun":"someone kind"}],interests:first?['Hiking','Sea swimming']:['hiking'] });
     }
     if(/Your ONLY job is to locate every PHOTOGRAPH OF THE PERSON/.test(prompt)){
@@ -76,7 +76,7 @@ const pressed=(u,re)=>!!u.byText('[data-origin-fields] button[aria-pressed="true
   check(!!name,'name prefilled from the profile');
   check(/41 · Dublin · Architect/.test(u.root().textContent),'key facts shown under the name');
   check(pressed(u,/^Dating app$/)&&pressed(u,/^Hinge/),'Dating app → Hinge pre-selected');
-  check(!!u.byText('[data-origin-fields] button',/Hinge\s*seen/),'Hinge marked as seen in the screenshot');
+  check(!!u.byText('[data-origin-fields] button',/Hinge\s*on screen/),'Hinge marked as on screen (proved by the screenshot)');
   check(pressed(u,/^She did$/),'she liked first detected');
   check(!!u.doc.querySelector('input[value="Love the hiking photo"]'),'her like comment captured');
   check(pressed(u,/^Today$/),'match date defaults to today');
@@ -191,5 +191,31 @@ const pressed=(u,re)=>!!u.byText('[data-origin-fields] button[aria-pressed="true
   check(JSON.stringify(u.w.inferOrigin('hinge'))===JSON.stringify({...u.w.emptyOrigin(),how:'app',app:'Hinge'}),'old "hinge" channel read back as Hinge');
   check(u.w.inferOrigin('Other').how==='other'&&u.w.inferOrigin('Through friends').how==='introduced'&&u.w.inferOrigin('').how==='','old Other / Through friends / blank channels read correctly ("Other" is not an app)');
   check(u.w.findPersonMatch([{name:'Orla',phone:'+353871234567'}],{name:'X',phones:['0871234567']}).kind==='phone','phone match ignores formatting and country code');
+
+  // ===== 8. the usual app, and no guessing which app =====
+  console.log('usual app');
+  api=mkApi(truth,{appEvidence:null});u=boot([],{apiKey:'sk-test',fetch:api.fetch,resources:'usable'});u.api=api;await u.wait(400);
+  await openImport(u,buf);
+  await u.until(()=>/Add as new match/.test(u.root().textContent),60000);
+  check(!pressed(u,/^Hinge/)&&!u.byText('[data-origin-fields] button',/on screen/),'the model says Hinge without proof: ignored, nothing marked "on screen"');
+  check(pressed(u,/^Dating app$/)&&!!u.byText('[data-origin-fields] button[aria-pressed="true"]',/^Bumble\s*usual$/),'your usual app (Bumble) filled in instead, marked "usual"');
+  check(JSON.parse(u.w.localStorage.getItem('rt:prefs')||'null')===null,'Bumble is the usual app before anything is set');
+  u.w.localStorage.setItem('rt:prefs',JSON.stringify({objective:'longterm',objectiveNote:'',updatedAt:'2026-12-05T00:00:00Z'}));
+  check(u.w.eval('Prefs').get().usualApp==='Bumble'&&u.w.eval('Prefs').get().objective==='longterm','settings saved by 4.0 (no usual app yet): Bumble, and what you want is kept');
+  u.w.localStorage.removeItem('rt:prefs');
+  await u.click(u.byText('button',/^\s*Cancel\s*$/));await u.wait(150);
+  await u.click(u.byText('button',/^\s*Add\s*$/));await u.wait(150);
+  check(pressed(u,/^Dating app$/)&&pressed(u,/^Bumble/),'adding by hand: Bumble filled in too');
+  await u.click(u.byText('button',/^\s*Cancel\s*$/));await u.wait(150);
+  await u.click(u.doc.querySelector('[aria-label="Settings"]'));
+  await u.until(()=>u.doc.querySelector('[data-usual-app]'));
+  check(!!u.byText('[data-usual-app] button[aria-pressed="true"]',/^Bumble$/),'Settings shows Bumble as the usual app');
+  await u.click(u.byText('[data-usual-app] button',/^Tinder$/));
+  check(JSON.parse(u.w.localStorage.getItem('rt:prefs')).usualApp==='Tinder','changed in Settings, saved with the synced settings');
+  await u.click(u.byText('[data-usual-app] button',/^None$/));
+  const h=u.byText('h3',/Settings/);await u.click(h.parentElement.querySelector('button'));await u.wait(150);
+  await u.click(u.byText('button',/^\s*Add\s*$/));await u.wait(150);
+  check(!pressed(u,/^Dating app$/),'usual app set to None: nothing assumed');
+  check(!u.errs.length,'no runtime errors '+JSON.stringify(u.errs.slice(0,2)));
   done();
 })().catch(e=>{console.error(e);process.exit(1)});

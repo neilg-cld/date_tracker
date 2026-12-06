@@ -476,6 +476,13 @@ const ORIGIN_HOWS = [
 const DATING_APPS = ['Hinge', 'Bumble', 'Tinder', 'Feeld', 'Happn', 'Inner Circle'];
 const DATING_APP_PATTERN = /\b(hinge|bumble|tinder|feeld|happn|inner ?circle|plenty ?of ?fish|pof|okcupid|match\.com|facebook dating|coffee meets bagel|raya|badoo|lovoo|eharmony|elite ?singles)\b/i;
 
+// Where a new entry starts: the app the screenshot proves, else your usual app.
+function usualApp() { return Prefs.get().usualApp || ''; }
+function startingOrigin(provenApp) {
+  const app = provenApp || usualApp();
+  return { ...emptyOrigin(), how: app ? 'app' : '', app };
+}
+
 function emptyOrigin() {
   return { how: '', app: '', where: '', introducedBy: '', firstMove: '', opener: '', source: '', addedAt: '' };
 }
@@ -844,7 +851,8 @@ const Sync = {
 // copy carries its own updatedAt so the most recent edit wins on any device.
 const Prefs = {
   KEY: 'rt:prefs',
-  empty() { return { objective: '', objectiveNote: '', updatedAt: '' }; },
+  // The usual app is Bumble until he picks another (or "none") in Settings.
+  empty() { return { objective: '', objectiveNote: '', usualApp: 'Bumble', updatedAt: '' }; },
   get() {
     try {
       const raw = JSON.parse(Local.get(this.KEY) || 'null');
@@ -852,6 +860,7 @@ const Prefs = {
       return {
         objective: typeof raw.objective === 'string' ? raw.objective : '',
         objectiveNote: typeof raw.objectiveNote === 'string' ? raw.objectiveNote : '',
+        usualApp: typeof raw.usualApp === 'string' ? raw.usualApp : 'Bumble',
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
       };
     } catch (e) { return this.empty(); }
@@ -869,6 +878,7 @@ const Prefs = {
     Local.set(this.KEY, JSON.stringify({
       objective: String(remote.objective || ''),
       objectiveNote: String(remote.objectiveNote || ''),
+      usualApp: typeof remote.usualApp === 'string' ? remote.usualApp : 'Bumble',
       updatedAt: String(remote.updatedAt),
     }));
     return true;
@@ -2445,7 +2455,8 @@ const PROFILE_EXTRACT_PROMPT = `These images are consecutive vertical PANELS of 
 "bio": string or null (ONLY a free-text "about me" paragraph she wrote as a standalone bio, transcribed exactly as written. If the profile has no such paragraph, return null. Never put prompt answers, badge text, interests or anything else in here, and never write a description of your own.),
 "prompts": array of objects {"question": string, "answer": string} — every prompt card on the profile. The QUESTION is the app's printed prompt exactly as shown (e.g. "I'm looking for", "I'm ready for someone who", "You'll probably run into me at", "My friends describe me as"). The ANSWER is her reply, transcribed exactly. Include prompt cards written over a photo. Do not paraphrase either part and do not invent prompts.
 "socials": array of strings — any Instagram/Spotify/other handles or links shown.
-"app": string or null — which dating app this screenshot is from (Hinge, Bumble, Tinder, Feeld, Happn, Inner Circle, Plenty of Fish, Facebook Dating…), judged from its layout, colours and wording. Null if you cannot tell.
+"app": string or null — which dating app this screenshot is from, ONLY if something on screen proves it: the app's name or logo, or wording only that app uses (Hinge: "Most Compatible", "Standouts", roses, "Send a like"; Bumble: "Your move", "Opening Moves", "SuperSwipe", "Backstory", the yellow bee logo; Tinder: the flame logo, "Super Like"; Feeld: "Desires", "Connections"). Layout, fonts, colours and the look of prompt cards are NOT enough — Hinge and Bumble now look alike. When in doubt, null: a wrong app is worse than none.
+"appEvidence": string or null — the exact text or logo on screen that proves the app. Null if app is null.
 "sheLikedFirst": true or false — true ONLY if the screen shows that SHE liked, matched or reached out first: e.g. "Liked your photo", "Liked your prompt", "She likes you", "Sent you a rose", "Admirer", a Bumble opening move she sent. False otherwise.
 "likeComment": string or null — any comment she attached to that like, transcribed exactly.
 "matchedDate": string or null — a match date printed on screen, as YYYY-MM-DD. Null unless an actual date is shown.
@@ -2493,7 +2504,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "contactName": string or null (her name from the chat header — not the user's own name),
 "userSide": "left" or "right" or null,
 "attributionConfidence": "high" or "low",
-"appName": string or null,
+"appName": string or null — the messaging or dating app, ONLY from its name, logo or wording only that app uses shown on screen. Hinge and Bumble chats look alike; when the screen does not prove which, null.
 "matchedDate": string or null (YYYY-MM-DD — only from an explicit "you matched/connected on" banner. Not a message date, not a date arranged to meet.),
 "threadStart": true or false — true if these images show the VERY BEGINNING of the conversation (the first message ever sent between you is visible, with nothing scrolled off above it: an opening line, a match banner, or empty space above the first bubble). False if the screenshot starts mid-conversation.
 "relativeDayMarkers": array of strings — relative day dividers shown, exactly as printed ("Today", "Yesterday", "Monday"). Empty if all dividers are absolute dates.
@@ -4371,7 +4382,9 @@ function mergeProfileDrafts(target, fields) {
 // whether she made the first move (a like, a rose, a comment on a photo).
 function collectOriginHints(target, fields) {
   const app = String(fields.app || '').trim();
-  if (!target.app && app && !/^(null|unknown|none)$/i.test(app)) target.app = app;
+  const evidence = String(fields.appEvidence || '').trim();
+  // An app is taken only with the proof that named it; a guess from the look of it is dropped.
+  if (!target.app && app && evidence && !/^(null|unknown|none)$/i.test(app)) target.app = app;
   if (!target.firstMove && fields.sheLikedFirst === true) target.firstMove = 'her';
   const opener = String(fields.likeComment || '').trim();
   if (!target.opener && opener) target.opener = opener;
@@ -5981,12 +5994,18 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.2.0';
+const APP_VERSION = '4.2.1';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.2.1', date: '2026-12-06', changes: [
+      ['fixed', 'A profile or chat screenshot was labelled with an app ("seen") from its look alone, and Hinge and Bumble now look alike. An app is now taken from a screenshot only when its name, logo or wording only that app uses is on screen, and then it is tagged "on screen"'],
+      ['added', 'Your usual app, in Settings: Bumble unless you change it. It is filled in for anyone you add, tagged "usual", unless her screenshot proves another app. Choose None to assume nothing. It syncs with your other settings'],
+    ],
+  },
   {
     version: '4.2.0', date: '2026-12-05', changes: [
       ['added', 'Relationship timeline, from Insights: everyone on one full-page chart, a bar each from start to end, ordered by start date and coloured by the stage it was in at the time. Each label is her name and how you met; tap it to open her page'],
@@ -7435,7 +7454,7 @@ function RelationshipTracker() {
 
 
   function startAddPerson() {
-    setPersonForm(emptyPersonForm);
+    setPersonForm({ ...emptyPersonForm, origin: startingOrigin('') });
     setNewFirstImp(emptyFirstImpressions());
     setPersonEditId('new');
     setShowPersonForm(true);
@@ -8801,10 +8820,12 @@ function Chip({ on, onClick, children, tag }) {
 
 function OriginFields({ origin, onChange, dateMet, onDate, knownChannels, detectedApp }) {
   const o = { ...emptyOrigin(), ...(origin || {}) };
+  const usual = usualApp();
   const set = patch => onChange({ ...o, ...patch });
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
   const apps = Array.from(new Set([
     ...(detectedApp ? [canonicalApp(detectedApp)] : []),
+    ...(usual ? [canonicalApp(usual)] : []),
     ...DATING_APPS,
     ...(knownChannels || []).filter(isDatingApp).map(canonicalApp),
   ]));
@@ -8828,7 +8849,7 @@ function OriginFields({ origin, onChange, dateMet, onDate, knownChannels, detect
           <div className="flex flex-wrap gap-1.5">
             {apps.map(a => (
               <Chip key={a} on={canonicalApp(o.app).toLowerCase() === a.toLowerCase()} onClick={() => set({ app: a })}
-                tag={detectedApp && canonicalApp(detectedApp) === a ? 'seen' : null}>{a}</Chip>
+                tag={detectedApp && canonicalApp(detectedApp) === a ? 'on screen' : usual && canonicalApp(usual) === a ? 'usual' : null}>{a}</Chip>
             ))}
           </div>
           <input value={customApp ? o.app : ''} onChange={e => set({ app: e.target.value })} placeholder="Another app"
@@ -11001,8 +11022,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
       const seen = [res.app, openedWith.appHint].find(isDatingApp);
       const detectedApp = seen ? canonicalApp(seen) : '';
       setDetected({ app: detectedApp, faceCheck: res.faceCheck || 'done' });
-      setOrigin({ ...emptyOrigin(), how: detectedApp ? 'app' : '', app: detectedApp,
-        firstMove: res.firstMove || '', opener: res.opener || '' });
+      setOrigin({ ...startingOrigin(detectedApp), firstMove: res.firstMove || '', opener: res.opener || '' });
       setForm(f => ({ ...emptyPersonForm, ...f, name: name || '', dateMet: res.matchedDate || TODAY() }));
       setPhotos(extractedPhotos);
       setProfilePhotoId((extractedPhotos.find(ph => !ph.noFace) || {}).id || null);
@@ -11485,7 +11505,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
       setMatchNote(match && match.kind === 'phone' ? 'Same phone number as ' + match.person.name + '.' : '');
       setNewName(p.contactName || '');
       const app = isDatingApp(p.appName) ? canonicalApp(p.appName) : '';
-      setNewOrigin({ ...emptyOrigin(), how: app ? 'app' : '', app });
+      setNewOrigin(startingOrigin(app));
       setNewFirstImp(emptyFirstImpressions());
       setNewDateMet(p0First(p));
       setDateValue(/yesterday/i.test(anchorLabel(p.relativeLabels || []).label) ? shiftDate(TODAY(), -1) : TODAY());
@@ -11813,6 +11833,19 @@ function ObjectivePanel({ onChanged }) {
       {!p.objective && (
         <p className="text-xs text-amber-700 mt-1">Not set yet. Until it is, the coaches don't know what good looks like for you.</p>
       )}
+
+      <h4 className="text-sm font-semibold text-stone-700 mt-4 mb-1">Your usual app</h4>
+      <p className="text-xs text-stone-500 mb-2">
+        Filled in for anyone you add, unless her screenshot clearly shows another app. You can still change it each time.
+      </p>
+      <div className="flex flex-wrap gap-1.5" data-usual-app>
+        {[...DATING_APPS, 'None'].map(a => {
+          const key = a === 'None' ? '' : a;
+          return (
+            <Chip key={a} on={(p.usualApp || '') === key} onClick={() => { setP(Prefs.set({ usualApp: key })); if (onChanged) onChanged(); }}>{a}</Chip>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -13361,6 +13394,19 @@ const COMMON_CHANNELS = ['Hinge', 'Tinder', 'Bumble', 'In person', 'Through frie
 const ORIGIN_HOWS = [['app', 'Dating app'], ['in person', 'Met in person'], ['introduced', 'Introduced'], ['social', 'Social media'], ['other', 'Other']];
 const DATING_APPS = ['Hinge', 'Bumble', 'Tinder', 'Feeld', 'Happn', 'Inner Circle'];
 const DATING_APP_PATTERN = /\b(hinge|bumble|tinder|feeld|happn|inner ?circle|plenty ?of ?fish|pof|okcupid|match\.com|facebook dating|coffee meets bagel|raya|badoo|lovoo|eharmony|elite ?singles)\b/i;
+
+// Where a new entry starts: the app the screenshot proves, else your usual app.
+function usualApp() {
+  return Prefs.get().usualApp || '';
+}
+function startingOrigin(provenApp) {
+  const app = provenApp || usualApp();
+  return {
+    ...emptyOrigin(),
+    how: app ? 'app' : '',
+    app
+  };
+}
 function emptyOrigin() {
   return {
     how: '',
@@ -13569,7 +13615,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-05 17:22 GMT';
+const BUILD_STAMP = '2026-12-06 20:34 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -13873,10 +13919,12 @@ const Sync = {
 // copy carries its own updatedAt so the most recent edit wins on any device.
 const Prefs = {
   KEY: 'rt:prefs',
+  // The usual app is Bumble until he picks another (or "none") in Settings.
   empty() {
     return {
       objective: '',
       objectiveNote: '',
+      usualApp: 'Bumble',
       updatedAt: ''
     };
   },
@@ -13887,6 +13935,7 @@ const Prefs = {
       return {
         objective: typeof raw.objective === 'string' ? raw.objective : '',
         objectiveNote: typeof raw.objectiveNote === 'string' ? raw.objectiveNote : '',
+        usualApp: typeof raw.usualApp === 'string' ? raw.usualApp : 'Bumble',
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : ''
       };
     } catch (e) {
@@ -13910,6 +13959,7 @@ const Prefs = {
     Local.set(this.KEY, JSON.stringify({
       objective: String(remote.objective || ''),
       objectiveNote: String(remote.objectiveNote || ''),
+      usualApp: typeof remote.usualApp === 'string' ? remote.usualApp : 'Bumble',
       updatedAt: String(remote.updatedAt)
     }));
     return true;
@@ -15818,7 +15868,8 @@ const PROFILE_EXTRACT_PROMPT = `These images are consecutive vertical PANELS of 
 "bio": string or null (ONLY a free-text "about me" paragraph she wrote as a standalone bio, transcribed exactly as written. If the profile has no such paragraph, return null. Never put prompt answers, badge text, interests or anything else in here, and never write a description of your own.),
 "prompts": array of objects {"question": string, "answer": string} — every prompt card on the profile. The QUESTION is the app's printed prompt exactly as shown (e.g. "I'm looking for", "I'm ready for someone who", "You'll probably run into me at", "My friends describe me as"). The ANSWER is her reply, transcribed exactly. Include prompt cards written over a photo. Do not paraphrase either part and do not invent prompts.
 "socials": array of strings — any Instagram/Spotify/other handles or links shown.
-"app": string or null — which dating app this screenshot is from (Hinge, Bumble, Tinder, Feeld, Happn, Inner Circle, Plenty of Fish, Facebook Dating…), judged from its layout, colours and wording. Null if you cannot tell.
+"app": string or null — which dating app this screenshot is from, ONLY if something on screen proves it: the app's name or logo, or wording only that app uses (Hinge: "Most Compatible", "Standouts", roses, "Send a like"; Bumble: "Your move", "Opening Moves", "SuperSwipe", "Backstory", the yellow bee logo; Tinder: the flame logo, "Super Like"; Feeld: "Desires", "Connections"). Layout, fonts, colours and the look of prompt cards are NOT enough — Hinge and Bumble now look alike. When in doubt, null: a wrong app is worse than none.
+"appEvidence": string or null — the exact text or logo on screen that proves the app. Null if app is null.
 "sheLikedFirst": true or false — true ONLY if the screen shows that SHE liked, matched or reached out first: e.g. "Liked your photo", "Liked your prompt", "She likes you", "Sent you a rose", "Admirer", a Bumble opening move she sent. False otherwise.
 "likeComment": string or null — any comment she attached to that like, transcribed exactly.
 "matchedDate": string or null — a match date printed on screen, as YYYY-MM-DD. Null unless an actual date is shown.
@@ -15865,7 +15916,7 @@ Respond with ONLY a JSON object, no other text, no markdown fences:
 "contactName": string or null (her name from the chat header — not the user's own name),
 "userSide": "left" or "right" or null,
 "attributionConfidence": "high" or "low",
-"appName": string or null,
+"appName": string or null — the messaging or dating app, ONLY from its name, logo or wording only that app uses shown on screen. Hinge and Bumble chats look alike; when the screen does not prove which, null.
 "matchedDate": string or null (YYYY-MM-DD — only from an explicit "you matched/connected on" banner. Not a message date, not a date arranged to meet.),
 "threadStart": true or false — true if these images show the VERY BEGINNING of the conversation (the first message ever sent between you is visible, with nothing scrolled off above it: an opening line, a match banner, or empty space above the first bubble). False if the screenshot starts mid-conversation.
 "relativeDayMarkers": array of strings — relative day dividers shown, exactly as printed ("Today", "Yesterday", "Monday"). Empty if all dividers are absolute dates.
@@ -18117,7 +18168,9 @@ function mergeProfileDrafts(target, fields) {
 // whether she made the first move (a like, a rose, a comment on a photo).
 function collectOriginHints(target, fields) {
   const app = String(fields.app || '').trim();
-  if (!target.app && app && !/^(null|unknown|none)$/i.test(app)) target.app = app;
+  const evidence = String(fields.appEvidence || '').trim();
+  // An app is taken only with the proof that named it; a guess from the look of it is dropped.
+  if (!target.app && app && evidence && !/^(null|unknown|none)$/i.test(app)) target.app = app;
   if (!target.firstMove && fields.sheLikedFirst === true) target.firstMove = 'her';
   const opener = String(fields.likeComment || '').trim();
   if (!target.opener && opener) target.opener = opener;
@@ -19782,12 +19835,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.2.0';
+const APP_VERSION = '4.2.1';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.2.1',
+  date: '2026-12-06',
+  changes: [['fixed', 'A profile or chat screenshot was labelled with an app ("seen") from its look alone, and Hinge and Bumble now look alike. An app is now taken from a screenshot only when its name, logo or wording only that app uses is on screen, and then it is tagged "on screen"'], ['added', 'Your usual app, in Settings: Bumble unless you change it. It is filled in for anyone you add, tagged "usual", unless her screenshot proves another app. Choose None to assume nothing. It syncs with your other settings']]
+}, {
   version: '4.2.0',
   date: '2026-12-05',
   changes: [['added', 'Relationship timeline, from Insights: everyone on one full-page chart, a bar each from start to end, ordered by start date and coloured by the stage it was in at the time. Each label is her name and how you met; tap it to open her page'], ['added', 'Periods: 3 months (the default), 6 months, 1 year, 2 years, All, or your own from and to dates. Show all, only live or only ended'], ['added', 'A line at every month, a dashed line for today, dots for dates and circles for booked ones, and a mark where each one ended'], ['added', 'Pinch with two fingers to zoom into the chart, then scroll sideways; or use − Fit +. On a phone held upright, "Go landscape" turns it sideways where the phone allows'], ['added', 'PDF: A4 landscape through the print screen (choose Save as PDF), names and sources drawn in, 16 relationships to a page']]
@@ -21105,7 +21162,10 @@ function RelationshipTracker() {
     setNotice('Conversation cleared — reimport the screenshots to read them again.');
   }
   function startAddPerson() {
-    setPersonForm(emptyPersonForm);
+    setPersonForm({
+      ...emptyPersonForm,
+      origin: startingOrigin('')
+    });
     setNewFirstImp(emptyFirstImpressions());
     setPersonEditId('new');
     setShowPersonForm(true);
@@ -22536,12 +22596,13 @@ function OriginFields({
     ...emptyOrigin(),
     ...(origin || {})
   };
+  const usual = usualApp();
   const set = patch => onChange({
     ...o,
     ...patch
   });
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
-  const apps = Array.from(new Set([...(detectedApp ? [canonicalApp(detectedApp)] : []), ...DATING_APPS, ...(knownChannels || []).filter(isDatingApp).map(canonicalApp)]));
+  const apps = Array.from(new Set([...(detectedApp ? [canonicalApp(detectedApp)] : []), ...(usual ? [canonicalApp(usual)] : []), ...DATING_APPS, ...(knownChannels || []).filter(isDatingApp).map(canonicalApp)]));
   const customApp = o.app && !apps.some(a => a.toLowerCase() === o.app.toLowerCase());
   const yesterday = shiftDate(TODAY(), -1);
   const whenLabel = o.how === 'app' ? 'Matched' : o.how === 'in person' ? 'Met' : 'Connected';
@@ -22569,7 +22630,7 @@ function OriginFields({
     onClick: () => set({
       app: a
     }),
-    tag: detectedApp && canonicalApp(detectedApp) === a ? 'seen' : null
+    tag: detectedApp && canonicalApp(detectedApp) === a ? 'on screen' : usual && canonicalApp(usual) === a ? 'usual' : null
   }, a))), /*#__PURE__*/React.createElement("input", {
     value: customApp ? o.app : '',
     onChange: e => set({
@@ -25368,9 +25429,7 @@ function ProfileImportModal({
         faceCheck: res.faceCheck || 'done'
       });
       setOrigin({
-        ...emptyOrigin(),
-        how: detectedApp ? 'app' : '',
-        app: detectedApp,
+        ...startingOrigin(detectedApp),
         firstMove: res.firstMove || '',
         opener: res.opener || ''
       });
@@ -25923,11 +25982,7 @@ function ChatImportModal({
       setMatchNote(match && match.kind === 'phone' ? 'Same phone number as ' + match.person.name + '.' : '');
       setNewName(p.contactName || '');
       const app = isDatingApp(p.appName) ? canonicalApp(p.appName) : '';
-      setNewOrigin({
-        ...emptyOrigin(),
-        how: app ? 'app' : '',
-        app
-      });
+      setNewOrigin(startingOrigin(app));
       setNewFirstImp(emptyFirstImpressions());
       setNewDateMet(p0First(p));
       setDateValue(/yesterday/i.test(anchorLabel(p.relativeLabels || []).label) ? shiftDate(TODAY(), -1) : TODAY());
@@ -26243,7 +26298,26 @@ function ObjectivePanel({
     className: "text-xs font-medium border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
   }, "Save words")), !p.objective && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-amber-700 mt-1"
-  }, "Not set yet. Until it is, the coaches don't know what good looks like for you."));
+  }, "Not set yet. Until it is, the coaches don't know what good looks like for you."), /*#__PURE__*/React.createElement("h4", {
+    className: "text-sm font-semibold text-stone-700 mt-4 mb-1"
+  }, "Your usual app"), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-500 mb-2"
+  }, "Filled in for anyone you add, unless her screenshot clearly shows another app. You can still change it each time."), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-1.5",
+    "data-usual-app": true
+  }, [...DATING_APPS, 'None'].map(a => {
+    const key = a === 'None' ? '' : a;
+    return /*#__PURE__*/React.createElement(Chip, {
+      key: a,
+      on: (p.usualApp || '') === key,
+      onClick: () => {
+        setP(Prefs.set({
+          usualApp: key
+        }));
+        if (onChanged) onChanged();
+      }
+    }, a);
+  })));
 }
 function CoachPanel({
   onChanged
