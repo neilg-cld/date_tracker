@@ -14,7 +14,7 @@ const closeSettings=async u=>{const h=u.byText('h3',/Settings/);await u.click(h.
   let u=boot([]);await u.wait(300);const W=u.w;
   const I=W.eval('INTENTIONS');
   check(!I.some(i=>/seeing what/i.test(i.label))&&!I.some(i=>/open to serious/i.test(i.label)),'"Seeing what\'s there" and "Open to serious" are gone: ticking several says it');
-  check(I.filter(i=>!i.solo).map(i=>i.label).join('|')==='Something casual|Ongoing, no labels|A relationship|A life partner','four outcomes, lightest to most committed');
+  check(I.filter(i=>!i.solo).map(i=>i.label).join('|')==='Something casual|A situationship|A relationship|A life partner','four outcomes, lightest to most committed');
   check(I.filter(i=>i.solo).map(i=>i.key).join()==='friendship,winding_down','two that only describe one person');
   const N=W.eval('normaliseIntentions');
   check(N(['partner','casual']).join()==='casual,partner','several outcomes kept, in order');

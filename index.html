@@ -1925,7 +1925,7 @@ function mergePeopleLists(current, incoming) {
 // The last two only ever describe one particular person, and stand alone.
 const INTENTIONS = [
   { key: 'casual', label: 'Something casual', blurb: 'Chemistry and good times, nothing to build.' },
-  { key: 'ongoing', label: 'Ongoing, no labels', blurb: 'Seeing someone regularly without a title on it.' },
+  { key: 'ongoing', label: 'A situationship', blurb: 'Seeing someone regularly, by choice, without a title on it.' },
   { key: 'relationship', label: 'A relationship', blurb: 'Exclusive and committed, if she is right.' },
   { key: 'partner', label: 'A life partner', blurb: 'Someone to build a future with — the end goal.' },
   { key: 'friendship', label: 'Just friends', blurb: 'You enjoy the time together; the romantic side is off.', solo: true },
@@ -6183,12 +6183,17 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.4.0';
+const APP_VERSION = '4.4.1';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.4.1', date: '2026-12-07', changes: [
+      ['changed', '"Ongoing, no labels" is now called "A situationship": seeing someone regularly, by choice, without a title on it. Anything already ticked stays ticked'],
+    ],
+  },
   {
     version: '4.4.0', date: '2026-12-07', changes: [
       ['changed', 'What you want is now four outcomes, lightest to most committed: Something casual, Ongoing with no labels, A relationship, A life partner. Tick as many as fit — more than one means it depends on the person, and the coaches then say which one each person looks likely to fit'],
@@ -13970,7 +13975,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-07 16:40 GMT';
+const BUILD_STAMP = '2026-12-07 16:48 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -15628,8 +15633,8 @@ const INTENTIONS = [{
   blurb: 'Chemistry and good times, nothing to build.'
 }, {
   key: 'ongoing',
-  label: 'Ongoing, no labels',
-  blurb: 'Seeing someone regularly without a title on it.'
+  label: 'A situationship',
+  blurb: 'Seeing someone regularly, by choice, without a title on it.'
 }, {
   key: 'relationship',
   label: 'A relationship',
@@ -20426,12 +20431,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.4.0';
+const APP_VERSION = '4.4.1';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.4.1',
+  date: '2026-12-07',
+  changes: [['changed', '"Ongoing, no labels" is now called "A situationship": seeing someone regularly, by choice, without a title on it. Anything already ticked stays ticked']]
+}, {
   version: '4.4.0',
   date: '2026-12-07',
   changes: [['changed', 'What you want is now four outcomes, lightest to most committed: Something casual, Ongoing with no labels, A relationship, A life partner. Tick as many as fit — more than one means it depends on the person, and the coaches then say which one each person looks likely to fit'], ['removed', '"Seeing what\'s there" and "Open to serious": they described how sure you were, which ticking several now says. "Just friends" and "Winding it down" stay, for one person only, and stand alone'], ['changed', 'Your earlier choices carry over: Seeing what\'s there → all four; Short-term → Something casual; Ongoing but casual → Ongoing; Open to serious → Ongoing and A relationship; Looking for a partner → A life partner'], ['added', 'About you, in Settings: whether you are a man or a woman, and whether you date women, men or both. The app and everything the coaches write use the right pronouns. Dating both: each new person is asked for, and it can be changed under Edit'], ['changed', 'Everyone already recorded is kept as a woman']]
