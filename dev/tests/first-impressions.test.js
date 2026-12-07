@@ -50,99 +50,98 @@ const closeModal=async u=>{const h=u.byText('h3',/Settings/);await u.click(h.par
   let a=api();u=boot([person()],{apiKey:'sk-test',fetch:a.fetch});await u.wait(400);
   await openSettings(u);
   check(/Not set yet/.test(u.doc.querySelector('[data-objective-panel]').textContent),'not set: says so');
-  check(!u.doc.querySelector('[data-objective-key="friendship"]')&&!u.doc.querySelector('[data-objective-key="winding_down"]'),'friendship and winding down are per person only, not a default');
-  await u.click(u.doc.querySelector('[data-objective-key="longterm"]'));
+  check(!u.doc.querySelector('[data-objective-panel] [data-intention-key="friendship"]')&&!u.doc.querySelector('[data-objective-panel] [data-intention-key="winding_down"]'),'friendship and winding down are per person only, not a default');
+  await u.click(u.doc.querySelector('[data-objective-panel] [data-intention-key="partner"]'));
   u.type(u.doc.querySelector('[data-objective-panel] textarea'),'Someone local who wants a partner');
   await u.click(u.byText('[data-objective-panel] button',/Save words/));
   const prefs=JSON.parse(u.w.localStorage.getItem('rt:prefs'));
-  check(prefs.objective==='longterm'&&prefs.objectiveNote==='Someone local who wants a partner'&&!!prefs.updatedAt,'saved with its own timestamp');
+  check(prefs.objectives.join()==='partner'&&prefs.objectiveNote==='Someone local who wants a partner'&&!!prefs.updatedAt,'saved with its own timestamp');
   await closeModal(u);
   await openPerson(u);
   const side=u.doc.querySelector('[data-objective]');
-  check(side&&side.getAttribute('data-objective')==='default'&&/Looking for a partner/.test(side.textContent)&&/your default/.test(side.textContent),'her page shows the default, labelled as the default');
+  check(side&&side.getAttribute('data-objective')==='default'&&/A life partner/.test(side.textContent)&&/your default/.test(side.textContent),'her page shows the default, labelled as the default');
   check(!!u.doc.querySelector('[data-attraction-missing]'),'an older record with no ratings is asked for them');
   await u.click(u.byText('[data-next-up] button',/Get the coaches' read/));
   await u.until(()=>u.stored()[0].coachRead);
-  check(/your default for everyone.*Looking for a partner/.test(a.calls.coach[0])&&/In your own words, what you want from dating: Someone local who wants a partner/.test(a.calls.coach[0]),'the coaches are told the default and his words');
+  check(/your default for everyone.*A life partner/.test(a.calls.coach[0])&&/In your own words, what you want from dating: Someone local who wants a partner/.test(a.calls.coach[0]),'the coaches are told the default and his words');
   check(!/THIS IS THE OPENING READ/.test(a.calls.coach[0]),'someone with history is not given an opening read');
   check(!u.doc.querySelector('[data-next-up][data-stale="1"]')&&!u.doc.querySelector('[data-next-up] [data-stale]'),'fresh read is not out of date');
 
   // changing the default makes the read out of date
   await u.click(u.byText('button',/All people/));await u.wait(150);
   await openSettings(u);
-  await u.click(u.doc.querySelector('[data-objective-key="shortterm"]'));
+  await u.click(u.doc.querySelector('[data-objective-panel] [data-intention-key="casual"]'));
   await closeModal(u);await openPerson(u);
   const nu=u.doc.querySelector('[data-next-up]');
   check(/Out of date/.test(nu.textContent),'changing what you want in Settings marks the read out of date');
 
   // her own setting overrides the default
   await u.click(u.byText('button',/^\s*(Edit|Set it)\s*$/));
-  await u.click(u.byText('button',/^Open to serious/));
+  await u.click(u.doc.querySelector('[data-intention-picker] [data-intention-key="relationship"]'));
   await u.click(u.byText('button',/^\s*Save\s*$/));await u.wait(200);
   const side2=u.doc.querySelector('[data-objective]');
-  check(side2.getAttribute('data-objective')==='own'&&/Open to serious/.test(side2.textContent)&&/set for her/.test(side2.textContent),'set for her: overrides the default');
+  check(side2.getAttribute('data-objective')==='own'&&/A relationship/.test(side2.textContent)&&/set for her/.test(side2.textContent),'set for her: overrides the default');
   await u.click(u.byText('[data-next-up] button',/Refresh/));
   await u.until(()=>a.calls.coach.length===2);await u.wait(200);
-  check(/What you want with her \(set for her specifically\): Open to serious/.test(a.calls.coach[1])&&!/your default for everyone/.test(a.calls.coach[1]),'the coaches are told her setting, not the default');
-  check(u.stored()[0].myRead.intention==='open_serious','saved on her record');
+  check(/What you want with her \(set for her specifically\): A relationship/.test(a.calls.coach[1])&&!/your default for everyone/.test(a.calls.coach[1]),'the coaches are told her setting, not the default');
+  check(u.stored()[0].myRead.intentions.join()==='relationship','saved on her record');
   // back to the default
   await u.click(u.byText('button',/^\s*Edit\s*$/));
   await u.click(u.doc.querySelector('[data-use-default]'));
   await u.click(u.byText('button',/^\s*Save\s*$/));await u.wait(200);
-  check(u.stored()[0].myRead.intention===''&&u.doc.querySelector('[data-objective]').getAttribute('data-objective')==='default','"My default" clears her own setting');
+  check(u.stored()[0].myRead.intentions===null&&u.doc.querySelector('[data-objective]').getAttribute('data-objective')==='default','"My default" clears her own setting');
   check(!u.errs.length,'no runtime errors '+JSON.stringify(u.errs.slice(0,2)));
 
   // ===== 3. the setting travels with sync, newest wins =====
   console.log('sync');
   u=boot([]);await u.wait(300);
   const P=u.w.eval('Prefs');
-  P.set({objective:'longterm'});const mine=P.get();
-  check(P.adopt({objective:'shortterm',updatedAt:'2000-01-01T00:00:00Z'})===false&&P.get().objective==='longterm','an older synced copy does not overwrite this device');
-  check(P.adopt({objective:'open_serious',objectiveNote:'x',updatedAt:'2999-01-01T00:00:00Z'})===true&&P.get().objective==='open_serious','a newer synced copy is taken');
+  P.set({objectives:['partner']});const mine=P.get();
+  check(P.adopt({objectives:['casual'],updatedAt:'2000-01-01T00:00:00Z'})===false&&P.get().objectives.join()==='partner','an older synced copy does not overwrite this device');
+  check(P.adopt({objectives:['relationship'],objectiveNote:'x',updatedAt:'2999-01-01T00:00:00Z'})===true&&P.get().objectives.join()==='relationship','a newer synced copy is taken');
   check(P.adopt(null)===false&&P.adopt({objective:'x'})===false,'a copy from an older version (no setting) changes nothing');
-  const parsed=await u.w.eval('parseSyncContent')(JSON.stringify({updatedAt:'t',people:[],prefs:{objective:'longterm',updatedAt:'t'}}));
-  check(parsed.prefs&&parsed.prefs.objective==='longterm','read from the synced file');
+  const parsed=await u.w.eval('parseSyncContent')(JSON.stringify({updatedAt:'t',people:[],prefs:{objectives:['partner'],updatedAt:'t'}}));
+  check(parsed.prefs&&parsed.prefs.objectives.join()==='partner','read from the synced file');
   // ghPush includes it
   let pushed=null;
-  u=boot([],{local:{'rt:gh-token':'tok','rt:gist-id':'g1','rt:prefs':JSON.stringify({objective:'longterm',objectiveNote:'',updatedAt:'2026-01-01T00:00:00Z'})},
+  u=boot([],{local:{'rt:gh-token':'tok','rt:gist-id':'g1','rt:prefs':JSON.stringify({objectives:['partner'],objectiveNote:'',updatedAt:'2026-01-01T00:00:00Z'})},
     fetch:async(w,url,init)=>{if(init&&init.method==='PATCH'){pushed=JSON.parse(JSON.parse(init.body).files['relationship-tracker-data.json'].content);return {ok:true,status:200,json:async()=>({})};}
       return {ok:true,status:200,json:async()=>({files:{'relationship-tracker-data.json':{content:JSON.stringify({updatedAt:'',people:[]})}}})};}});
   await u.wait(500);
   await u.w.eval('ghPush')([]);
-  check(pushed&&pushed.prefs&&pushed.prefs.objective==='longterm','pushed with the data');
+  check(pushed&&pushed.prefs&&pushed.prefs.objectives.join()==='partner','pushed with the data');
 
   // ===== 4. a new person from a chat import =====
   console.log('new person from a chat');
-  a=api();u=boot([],{apiKey:'sk-test',fetch:a.fetch,resources:'usable',local:{'rt:prefs':JSON.stringify({objective:'longterm',objectiveNote:'',updatedAt:'2026-01-01T00:00:00Z'})}});
+  a=api();u=boot([],{apiKey:'sk-test',fetch:a.fetch,resources:'usable',local:{'rt:prefs':JSON.stringify({objectives:['partner'],objectiveNote:'',updatedAt:'2026-01-01T00:00:00Z'})}});
   await u.wait(400);
   await u.click(u.byText('button',/^\s*Chats\s*$/));
   const input=await u.until(()=>u.doc.querySelector('input[type=file][accept="image/*"][multiple]'));
   const buf=chatImage();const f=new u.w.File([buf],'chat.png',{type:'image/png'});f.__dataUrl='data:image/png;base64,'+buf.toString('base64');
   u.setFiles(input,[f]);
   await u.until(()=>u.doc.querySelector('[data-first-impressions]'),60000);
-  check(/Looking for a partner/.test(u.doc.querySelector('[data-first-impressions]').textContent)&&/your default/.test(u.doc.querySelector('[data-first-impressions]').textContent),'the default is shown where she is added');
+  check(/A life partner/.test(u.doc.querySelector('[data-first-impressions]').textContent)&&/your default/.test(u.doc.querySelector('[data-first-impressions]').textContent),'the default is shown where she is added');
   await u.click(u.byText('button',/^\s*Save\s*$/));await u.wait(300);
   check(!(u.stored()||[]).length&&/Rate both kinds of attraction/.test(u.root().textContent),'no ratings: not saved, told why');
   await u.click(u.doc.querySelector('[data-rating=physical] button[aria-label="3 stars"]'));
   await u.click(u.doc.querySelector('[data-rating=profile] button[aria-label="4 stars"]'));
   await u.click(u.byText('[data-first-impressions] button',/Something different with her/));
-  const sel=u.doc.querySelector('[data-first-impressions] select');
-  sel.value='shortterm';sel.dispatchEvent(new u.w.Event('change',{bubbles:true}));await u.wait(50);
+  await u.click(u.doc.querySelector('[data-first-impressions] [data-intention-key="casual"]'));
   await u.click(u.byText('button',/^\s*Save\s*$/));
   await u.until(()=>(u.stored()||[])[0]&&u.stored()[0].coachRead,30000);
   const s=u.stored()[0];
-  check(s.stage==='New match'&&s.myRead.attractionPhysical===3&&s.myRead.attractionProfile===4&&s.myRead.interest===60&&s.myRead.intention==='shortterm','saved: ratings, interest 60%, her own setting');
+  check(s.stage==='New match'&&s.myRead.attractionPhysical===3&&s.myRead.attractionProfile===4&&s.myRead.interest===60&&s.myRead.intentions.join()==='casual','saved: ratings, interest 60%, her own setting');
   check(a.calls.coach.length===1&&a.calls.order.indexOf('coach')>a.calls.order.indexOf('chat'),'one first read, after the chat was read');
   check(/her week in Galway|They talked about her week/.test(a.calls.coach[0]),'and it sees the chat');
-  check(/set for her specifically\): Short-term/.test(a.calls.coach[0])&&/physical attraction: 3\/5; profile attraction: 4\/5/.test(a.calls.coach[0]),'with her setting and both ratings');
+  check(/set for her specifically\): Something casual/.test(a.calls.coach[0])&&/physical attraction: 3\/5; profile attraction: 4\/5/.test(a.calls.coach[0]),'with her setting and both ratings');
   check(!u.errs.length,'no runtime errors '+JSON.stringify(u.errs.slice(0,2)));
 
   // ===== 5. an existing person gets no gate =====
   console.log('existing records');
-  u=boot([person({myRead:{intention:'longterm'}})],{local:{'rt:prefs':JSON.stringify({objective:'longterm',updatedAt:'2026-01-01T00:00:00Z'})}});await u.wait(400);
-  check(!/Looking for a partner/i.test(u.byText('button',/Test Match/).textContent),'home card: no badge when her setting equals the default');
-  u=boot([person({myRead:{intention:'friendship'}})],{local:{'rt:prefs':JSON.stringify({objective:'longterm',updatedAt:'2026-01-01T00:00:00Z'})}});await u.wait(400);
+  u=boot([person({myRead:{intentions:['partner']}})],{local:{'rt:prefs':JSON.stringify({objectives:['partner'],updatedAt:'2026-01-01T00:00:00Z'})}});await u.wait(400);
+  check(!/life partner/i.test(u.byText('button',/Test Match/).textContent),'home card: no badge when her setting equals the default');
+  u=boot([person({myRead:{intention:'friendship'}})],{local:{'rt:prefs':JSON.stringify({objectives:['partner'],updatedAt:'2026-01-01T00:00:00Z'})}});await u.wait(400);
   await openPerson(u);
-  check(/Friendship only/.test(u.doc.querySelector('[data-objective]').textContent),'an older record with its own intention keeps it as her setting');
+  check(/Just friends/.test(u.doc.querySelector('[data-objective]').textContent),'an older record with its own intention keeps it as her setting');
   done();
 })().catch(e=>{console.error(e);process.exit(1)});

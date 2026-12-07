@@ -462,6 +462,9 @@ const DATE_STATUSES = ['Upcoming', 'Completed', 'Proposed', 'Cancelled', 'No sho
 const END_REASONS = ['Ghosted', 'They ended it', 'I ended it', 'Mutual', 'Moved away', 'Other'];
 // Stored as the party, so it reads correctly wherever it is shown.
 const CANCELLED_BY = ['She did', 'I did', 'Both / circumstances', 'Unspecified'];
+// Stored values stay as they are; what is shown follows the person's pronouns.
+function cancelledByLabel(v, person) { return v === 'She did' ? PN(person).She + ' did' : v; }
+function contactTypeLabel(v, person) { return v === 'Saw her in person' ? 'Saw ' + PN(person).her + ' in person' : v; }
 const COMMON_CHANNELS = ['Hinge', 'Tinder', 'Bumble', 'In person', 'Through friends', 'Work', 'Other'];
 
 // ---------- How it started ----------
@@ -527,8 +530,9 @@ function originSummary(person) {
   else if (o.how === 'social') parts.push('Connected on ' + (o.where || 'social media'));
   else if (o.how === 'other') parts.push(o.where || 'Other');
   else if (person && person.meetingChannel) parts.push('Met through ' + person.meetingChannel);
-  if (o.firstMove === 'her') parts.push(o.how === 'app' ? 'she liked you first' : 'she made the first move');
-  else if (o.firstMove === 'me') parts.push(o.how === 'app' ? 'you liked her first' : 'you made the first move');
+  const pn = PN(person);
+  if (o.firstMove === 'her') parts.push(o.how === 'app' ? pn.she + ' liked you first' : pn.she + ' made the first move');
+  else if (o.firstMove === 'me') parts.push(o.how === 'app' ? 'you liked ' + pn.her + ' first' : 'you made the first move');
   else if (o.firstMove === 'mutual') parts.push('mutual');
   return parts.join(' · ');
 }
@@ -880,13 +884,19 @@ const Deleted = {
 const Prefs = {
   KEY: 'rt:prefs',
   // The usual app is Bumble until he picks another (or "none") in Settings.
-  empty() { return { objective: '', objectiveNote: '', usualApp: 'Bumble', updatedAt: '' }; },
+  empty() { return { objectives: [], objective: '', objectiveNote: '', usualApp: 'Bumble', userSex: 'man', seeking: 'women', updatedAt: '' }; },
   get() {
     try {
       const raw = JSON.parse(Local.get(this.KEY) || 'null');
       if (!raw || typeof raw !== 'object') return this.empty();
+      // The default can only be outcomes: "just friends" and "winding down" are about one person.
+      const objectives = normaliseIntentions(Array.isArray(raw.objectives) ? raw.objectives : null,
+        Array.isArray(raw.objectives) ? '' : raw.objective).filter(k => OUTCOME_KEYS.includes(k));
       return {
+        objectives,
         objective: typeof raw.objective === 'string' ? raw.objective : '',
+        userSex: raw.userSex === 'woman' ? 'woman' : 'man',
+        seeking: ['women', 'men', 'both'].includes(raw.seeking) ? raw.seeking : 'women',
         objectiveNote: typeof raw.objectiveNote === 'string' ? raw.objectiveNote : '',
         usualApp: typeof raw.usualApp === 'string' ? raw.usualApp : 'Bumble',
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
@@ -904,6 +914,8 @@ const Prefs = {
     const mine = this.get();
     if (mine.updatedAt && mine.updatedAt >= remote.updatedAt) return false;
     Local.set(this.KEY, JSON.stringify({
+      objectives: Array.isArray(remote.objectives) ? remote.objectives : undefined,
+      userSex: remote.userSex, seeking: remote.seeking,
       objective: String(remote.objective || ''),
       objectiveNote: String(remote.objectiveNote || ''),
       usualApp: typeof remote.usualApp === 'string' ? remote.usualApp : 'Bumble',
@@ -1561,6 +1573,8 @@ function backfillPerson(p) {
     out.relEnd = ''; out.relEndSource = '';
   }
   if (out.endDateSource === undefined) out.endDateSource = out.endDate ? 'manual' : '';
+  // Everyone recorded before sex could be set was a woman.
+  if (out.sex !== 'female' && out.sex !== 'male') out.sex = 'female';
   return out;
 }
 
@@ -1654,7 +1668,7 @@ function dayNeedsCondense(day) {
 
 // Condense the given dates of a person's days. Highlights already kept on
 // earlier days are passed along, so the same fact is not "remembered" twice.
-async function condenseDays(days, dates, personName, onProgress) {
+async function condenseDays(days, dates, personName, onProgress, subject) {
   const all = [...(days || [])].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   const want = new Set(dates);
   const todo = all.filter(d => want.has(d.date));
@@ -1670,7 +1684,7 @@ async function condenseDays(days, dates, personName, onProgress) {
     const text = 'Conversation with ' + (personName || 'her') + '.\n\n'
       + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '')
       + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n')
-      + '\n\n' + DAY_CONDENSE_PROMPT;
+      + '\n\n' + DAY_CONDENSE_PROMPT + pronounNote(subject);
     const res = await callVision([{ type: 'text', text }], 2500);
     const got = new Map((Array.isArray(res && res.days) ? res.days : []).filter(x => x && x.date).map(x => [x.date, x]));
     chunk.forEach(d => {
@@ -1687,11 +1701,11 @@ async function condenseDays(days, dates, personName, onProgress) {
   return all.map(d => byDate.get(d.date));
 }
 
-async function summariseDay(day, personName) {
+async function summariseDay(day, personName, subject) {
   const lines = (day.points || []).map(p => (p.from === 'me' ? 'Me: ' : 'She: ') + p.point).join('\n');
   if (!lines.trim()) return null;
   const body = 'Conversation with ' + (personName || 'her') + ' on ' + (day.date || 'an unknown date') + ':\n' + lines
-    + '\n\n' + DAY_SUMMARY_PROMPT;
+    + '\n\n' + DAY_SUMMARY_PROMPT + pronounNote(subject);
   const result = await callVision([{ type: 'text', text: body }], 1200);
   return {
     summary: String((result && result.summary) || '').trim(),
@@ -1906,15 +1920,82 @@ function mergePeopleLists(current, incoming) {
 // The app measured her closely and never asked what you actually want. Advice
 // without that is advice for a man with one setting.
 
+// What he wants: outcomes, from lightest to most committed. Pick any number —
+// more than one means "it depends on her". Nothing picked means undecided.
+// The last two only ever describe one particular person, and stand alone.
 const INTENTIONS = [
-  { key: 'undecided', label: 'Seeing what\'s there', blurb: 'Early days, no decision made.' },
-  { key: 'shortterm', label: 'Short-term / fun', blurb: 'Attraction is there, not looking to build anything.' },
-  { key: 'ongoing_casual', label: 'Ongoing but casual', blurb: 'Happy seeing her regularly with no title on it.' },
-  { key: 'open_serious', label: 'Open to serious', blurb: 'Would let it become something if it earns that.' },
-  { key: 'longterm', label: 'Looking for a partner', blurb: 'This is the outcome you actually want.' },
-  { key: 'friendship', label: 'Friendship only', blurb: 'You enjoy her, the romantic side is not on.' },
-  { key: 'winding_down', label: 'Winding it down', blurb: 'On the way out, handling it decently.' },
+  { key: 'casual', label: 'Something casual', blurb: 'Chemistry and good times, nothing to build.' },
+  { key: 'ongoing', label: 'Ongoing, no labels', blurb: 'Seeing someone regularly without a title on it.' },
+  { key: 'relationship', label: 'A relationship', blurb: 'Exclusive and committed, if she is right.' },
+  { key: 'partner', label: 'A life partner', blurb: 'Someone to build a future with — the end goal.' },
+  { key: 'friendship', label: 'Just friends', blurb: 'You enjoy the time together; the romantic side is off.', solo: true },
+  { key: 'winding_down', label: 'Winding it down', blurb: 'On the way out, handled decently.', solo: true },
 ];
+const OUTCOME_KEYS = ['casual', 'ongoing', 'relationship', 'partner'];
+
+// ---------- Who he is, who she is: pronouns ----------
+// Settings holds his sex and who he dates. Each person can carry her own
+// ('female' / 'male'); asked for when he dates both.
+function partnerSex(person) {
+  if (person && (person.sex === 'female' || person.sex === 'male')) return person.sex;
+  const s = Prefs.get().seeking;
+  return s === 'men' ? 'male' : s === 'women' ? 'female' : '';
+}
+
+// Pronouns for the person he is dating. her = object (ask her), her_ =
+// possessive (her profile). Without a person and dating both: "her or him".
+function PN(person) {
+  const sx = partnerSex(person);
+  const p = sx === 'male'
+    ? { she: 'he', her: 'him', her_: 'his', hers: 'his', herself: 'himself', woman: 'man' }
+    : sx === 'female'
+      ? { she: 'she', her: 'her', her_: 'her', hers: 'hers', herself: 'herself', woman: 'woman' }
+      : { she: 'she or he', her: 'her or him', her_: 'her or his', hers: 'hers or his', herself: 'herself or himself', woman: 'person' };
+  const cap = w => w.charAt(0).toUpperCase() + w.slice(1);
+  return { ...p, She: cap(p.she), Her: cap(p.her), Her_: cap(p.her_) };
+}
+
+// The prompts are written for a man dating a woman. When that is not the
+// case, the model is told who is who, and to write with the right pronouns.
+function pronounNote(person) {
+  const me = Prefs.get().userSex;
+  const sx = partnerSex(person);
+  if (me === 'man' && sx === 'female') return '';
+  const reader = me === 'woman' ? 'a woman' : 'a man';
+  const other = sx === 'male' ? 'a man' : sx === 'female' ? 'a woman' : 'a man or a woman (judge from what you see; if you cannot tell, say "they")';
+  const otherPn = sx === 'male' ? '"he", "him", "his"' : sx === 'female' ? '"she", "her"' : 'the right pronouns';
+  return '\n\nWHO IS WHO — this overrides the wording above. The instructions were written for a man dating a woman, '
+    + 'so they say "he/him/his" for the reader and "she/her" or "woman" for the person being dated. In fact the reader is '
+    + reader + ' and the person being dated is ' + other + '. Read every instruction with that swap. In everything you write, '
+    + 'use ' + otherPn + ' for the person being dated, and keep addressing the reader as "you". '
+    + (me === 'woman' ? 'Where coaching advice assumes the reader is a man, adapt it to a woman dating ' + (sx === 'female' ? 'a woman' : 'a man') + ' rather than applying it literally.' : '');
+}
+
+// The single choices from before 4.4, as the new outcomes. "Seeing what's there"
+// meant open to anything; "Open to serious" meant ongoing now, more if earned.
+const LEGACY_INTENTIONS = {
+  undecided: ['casual', 'ongoing', 'relationship', 'partner'],
+  shortterm: ['casual'],
+  ongoing_casual: ['ongoing'],
+  open_serious: ['ongoing', 'relationship'],
+  longterm: ['partner'],
+  friendship: ['friendship'],
+  winding_down: ['winding_down'],
+};
+function normaliseIntentions(list, legacy) {
+  let keys = Array.isArray(list) ? list : (legacy ? (LEGACY_INTENTIONS[legacy] || []) : []);
+  keys = keys.filter(k => INTENTIONS.some(i => i.key === k));
+  const solo = keys.find(k => INTENTIONS.find(i => i.key === k).solo);
+  if (solo) return [solo];
+  return OUTCOME_KEYS.filter(k => keys.includes(k));
+}
+// "A relationship or a life partner"
+function intentionsLabel(keys) {
+  const labels = (keys || []).map(k => (INTENTIONS.find(i => i.key === k) || {}).label).filter(Boolean);
+  if (!labels.length) return '';
+  if (labels.length === 1) return labels[0];
+  return labels.slice(0, -1).join(', ') + ' or ' + labels[labels.length - 1].replace(/^A /, 'a ').replace(/^Something/, 'something').replace(/^Ongoing/, 'ongoing');
+}
 
 const TRAVEL_OPTIONS = ['Under 20 min', '20–45 min', '45–90 min', 'Over 90 min'];
 const SCHEDULE_OPTIONS = ['Easy — we can meet most weeks', 'Workable with notice', 'Difficult — rarely line up'];
@@ -1924,7 +2005,8 @@ function emptyMyRead() {
   return {
     interest: null,          // 0-100, your side, mirroring hers
     interestSource: '',      // 'seeded' from the attraction ratings until he moves it himself ('manual')
-    intention: '',           // blank = follow the default in Settings
+    intentions: null,        // her own list of outcomes (see INTENTIONS); null = follow the default in Settings
+    intention: '',           // the single choice from before 4.4, read only for older records
     intentionNote: '',       // optional, what you want with her specifically
     attractionPhysical: 0,   // 1-5, her looks
     attractionProfile: 0,    // 1-5, what she put across: profile, prompts, or how she came across in person
@@ -1946,24 +2028,39 @@ function intentionLabel(key) {
 
 function myReadIsEmpty(r) {
   if (!r) return true;
-  return r.interest === null && !r.intention && !r.intentionNote && !r.attraction && !r.enjoyment
+  return r.interest === null && !r.intention && !(Array.isArray(r.intentions) && r.intentions.length) && !r.intentionNote && !r.attraction && !r.enjoyment
     && !r.attractionPhysical && !r.attractionProfile
     && !r.travel && !r.schedules && !r.lifeFit && !r.dealbreakers && !r.notes && !(r.flags || []).length;
 }
 
 // The objectives that make sense as a default for everyone. Friendship and
 // winding down only ever describe one particular person.
-const DEFAULT_OBJECTIVE_KEYS = ['undecided', 'shortterm', 'ongoing_casual', 'open_serious', 'longterm'];
+// Her own setting, if he made one: a list of keys, or null to follow the default.
+// Records from before 4.4 hold a single key in `intention`.
+function ownIntentions(myRead) {
+  const r = myRead || {};
+  const keys = normaliseIntentions(Array.isArray(r.intentions) ? r.intentions : null, Array.isArray(r.intentions) ? '' : r.intention);
+  return keys.length ? keys : null;
+}
+
+function objectiveFrom(keys, source, note, defaultNote) {
+  return {
+    keys, source, note: note || '', defaultNote: defaultNote || '',
+    key: keys.join('+'),
+    label: intentionsLabel(keys),
+    blurb: keys.map(k => INTENTIONS.find(i => i.key === k).blurb).join(' / '),
+    dependsOnHer: keys.length > 1,
+  };
+}
 
 // What he wants with her: his own setting for her if he made one, otherwise the
 // default from Settings.
 function effectiveObjective(person) {
   const r = { ...emptyMyRead(), ...((person && person.myRead) || {}) };
   const prefs = Prefs.get();
-  const own = INTENTIONS.find(i => i.key === r.intention);
-  if (own) return { ...own, note: r.intentionNote || '', source: 'own', defaultNote: prefs.objectiveNote || '' };
-  const def = INTENTIONS.find(i => i.key === prefs.objective);
-  if (def) return { ...def, note: r.intentionNote || '', source: 'default', defaultNote: prefs.objectiveNote || '' };
+  const own = ownIntentions(r);
+  if (own) return objectiveFrom(own, 'own', r.intentionNote, prefs.objectiveNote);
+  if (prefs.objectives.length) return objectiveFrom(prefs.objectives, 'default', r.intentionNote, prefs.objectiveNote);
   return null;
 }
 
@@ -1988,15 +2085,23 @@ function reseedInterest(r) {
 
 // The essentials asked for when anyone is added.
 function emptyFirstImpressions() {
-  return { physical: 0, profile: 0, intention: '', intentionNote: '' };
+  return { physical: 0, profile: 0, intentions: [], intentionNote: '', sex: '' };
 }
 
 function firstImpressionsMissing(fi) {
   const f = fi || {};
+  if (Prefs.get().seeking === 'both' && !f.sex) return 'Say whether this is a man or a woman before saving.';
   if (!f.physical && !f.profile) return 'Rate both kinds of attraction — physical and profile — before saving. The coaches\' first read is built on them.';
   if (!f.physical) return 'Rate physical attraction before saving.';
   if (!f.profile) return 'Rate profile attraction before saving.';
   return '';
+}
+
+// Chosen when he dates both; otherwise follows who he dates.
+function newPersonSex(fi) {
+  const f = fi || {};
+  if (f.sex === 'female' || f.sex === 'male') return f.sex;
+  return partnerSex(null) || 'female';
 }
 
 function myReadFromFirstImpressions(fi) {
@@ -2005,7 +2110,7 @@ function myReadFromFirstImpressions(fi) {
     ...emptyMyRead(),
     attractionPhysical: f.physical,
     attractionProfile: f.profile,
-    intention: f.intention || '',
+    intentions: (f.intentions || []).length ? normaliseIntentions(f.intentions) : null,
     intentionNote: (f.intentionNote || '').trim(),
   });
 }
@@ -2017,6 +2122,7 @@ function coachInputsKey(person) {
   const obj = effectiveObjective(person);
   const text = JSON.stringify([
     obj ? [obj.key, obj.source, obj.note, obj.defaultNote] : null,
+    partnerSex(person), Prefs.get().userSex,
     r.attractionPhysical, r.attractionProfile, r.attraction, r.enjoyment, r.interest,
     r.travel, r.schedules, r.lifeFit, r.dealbreakers, r.notes, r.flags || [],
   ]);
@@ -2035,10 +2141,10 @@ function interestGap(person) {
 
 // What a date's status means right now, rather than what was typed when it was
 // created. An Upcoming date whose day has arrived should say so.
-function liveDateState(d) {
+function liveDateState(d, person) {
   if (!d) return { key: 'unknown', label: '—', tone: 'bg-stone-100 text-stone-600' };
   if (d.status === 'Cancelled') {
-    const by = { 'She did': ' by her', 'I did': ' by me', 'Both / circumstances': ' — circumstances' }[d.cancelledBy] || '';
+    const by = { 'She did': ' by ' + PN(person).her, 'I did': ' by me', 'Both / circumstances': ' — circumstances' }[d.cancelledBy] || '';
     return { key: 'cancelled', label: 'Cancelled' + by, tone: 'bg-stone-200 text-stone-600' };
   }
   if (d.status === 'No show') return { key: 'noshow', label: 'No show', tone: 'bg-red-50 text-red-700' };
@@ -4578,6 +4684,13 @@ const REQUEST_TIMEOUT_MS = 120000;
 
 async function callVision(contentBlocks, maxTokens, attempt) {
   const apiKey = requireApiKey();
+  // Screenshot readers have no person yet: tell them who is who from Settings,
+  // unless the caller already did for a particular person.
+  if (!attempt) {
+    const note = pronounNote(null);
+    const said = contentBlocks.some(b => b.type === 'text' && /WHO IS WHO/.test(b.text || ''));
+    if (note && !said) contentBlocks = [...contentBlocks, { type: 'text', text: note.trim() }];
+  }
   let response;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
@@ -5257,7 +5370,12 @@ function buildCoachContext(person, brief) {
       lines.push((objective.source === 'own'
         ? 'What you want with her (set for her specifically): '
         : 'What you want from dating (your default for everyone — you have not set anything different for her): ')
-        + objective.label + ' — ' + objective.blurb);
+        + objective.keys.map(k => { const i = INTENTIONS.find(x => x.key === k); return i.label + ' (' + i.blurb + ')'; }).join('; '));
+      if (objective.dependsOnHer) {
+        lines.push('He is open to more than one of these: which he goes for depends on the woman. Judge from her profile and '
+          + 'behaviour which of them she is likely to fit, say so plainly in the status, and shape the advice to that one. '
+          + 'If she looks set on something outside his list, say that too.');
+      }
       if (objective.defaultNote && objective.source === 'default') lines.push('In your own words, what you want from dating: ' + objective.defaultNote);
       if (objective.note) lines.push('In your own words, what you want with her: ' + objective.note);
     }
@@ -5338,7 +5456,7 @@ function buildCoachPrompt() {
 
 async function generateCoachSummary(person, onProgress) {
   const COACH_PROMPT = buildCoachPrompt();
-  const full = buildCoachContext(person) + '\n\n' + COACH_PROMPT;
+  const full = buildCoachContext(person) + '\n\n' + COACH_PROMPT + pronounNote(person);
   const attempts = [
     { text: full, tokens: 4000, label: null },
     {
@@ -5348,7 +5466,7 @@ async function generateCoachSummary(person, onProgress) {
     },
     {
       // Last resort: less detail in, less asked for out. Better a short read than none.
-      text: buildCoachContext(person, true) + '\n\n' + COACH_PROMPT
+      text: buildCoachContext(person, true) + '\n\n' + COACH_PROMPT + pronounNote(person)
         + '\n\nReturn "dateNotes" and "coachViews" as empty arrays and keep the whole reply under 150 words.',
       tokens: 4000,
       label: 'Still too long — falling back to a short read…',
@@ -5466,8 +5584,8 @@ function StatusPanel({ read, busy, error, onRefresh, onOpenSettings, myRead, per
             <>
               <InterestGauge value={read.interestLevel} />
               <p className="text-[10px] uppercase tracking-wide text-stone-400 -mt-1">
-                Her interest level ·{' '}
-                {read.interestLevel >= 90 ? 'high, she makes it easy'
+                {PN(person).Her_} interest level ·{' '}
+                {read.interestLevel >= 90 ? 'high, ' + PN(person).she + ' makes it easy'
                   : read.interestLevel >= 70 ? 'interested, you lead'
                   : read.interestLevel >= 51 ? 'lukewarm'
                   : read.interestLevel >= 31 ? 'low' : 'gone'}
@@ -6065,12 +6183,21 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.3.0';
+const APP_VERSION = '4.4.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.4.0', date: '2026-12-07', changes: [
+      ['changed', 'What you want is now four outcomes, lightest to most committed: Something casual, Ongoing with no labels, A relationship, A life partner. Tick as many as fit — more than one means it depends on the person, and the coaches then say which one each person looks likely to fit'],
+      ['removed', '"Seeing what\'s there" and "Open to serious": they described how sure you were, which ticking several now says. "Just friends" and "Winding it down" stay, for one person only, and stand alone'],
+      ['changed', 'Your earlier choices carry over: Seeing what\'s there → all four; Short-term → Something casual; Ongoing but casual → Ongoing; Open to serious → Ongoing and A relationship; Looking for a partner → A life partner'],
+      ['added', 'About you, in Settings: whether you are a man or a woman, and whether you date women, men or both. The app and everything the coaches write use the right pronouns. Dating both: each new person is asked for, and it can be changed under Edit'],
+      ['changed', 'Everyone already recorded is kept as a woman'],
+    ],
+  },
   {
     version: '4.3.0', date: '2026-12-07', changes: [
       ['fixed', 'Someone added on one device could vanish at the next sync. Each upload replaced the whole synced copy with what that device held, so a copy left open elsewhere (a phone in the background, a laptop tab) wiped out anything added since it last looked'],
@@ -6792,7 +6919,7 @@ async function askCoach(person, question, history) {
 
   const blocks = [{
     type: 'text',
-    text: context + readSummary + '\n\n' + buildCoachPrompt() + '\n\n' + COACH_CHAT_PROMPT,
+    text: context + readSummary + '\n\n' + buildCoachPrompt() + '\n\n' + COACH_CHAT_PROMPT + pronounNote(person),
   }];
 
   const messages = [
@@ -6846,10 +6973,10 @@ async function askCoach(person, question, history) {
   return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
 }
 
-const COACH_SUGGESTIONS = [
+const coachSuggestions = pn => [
   'What should I say next?',
-  'Draft a message asking her out',
-  'Is she actually interested?',
+  'Draft a message asking ' + pn.her + ' out',
+  'Is ' + pn.she + ' actually interested?',
   'Am I overinvesting here?',
   'Should I let this one go?',
 ];
@@ -6936,7 +7063,7 @@ function CoachChat({ person, messages, busy, error, onAsk, onClear }) {
           </div>
 
           <div className="flex gap-1.5 flex-wrap mt-2">
-            {COACH_SUGGESTIONS.map(q => (
+            {coachSuggestions(PN(person)).map(q => (
               <button key={q} onClick={() => send(q)} disabled={busy}
                 className="text-xs px-2.5 py-1 rounded-full border border-stone-300 bg-white text-stone-600 hover:bg-stone-50 disabled:opacity-50">
                 {q}
@@ -7477,7 +7604,7 @@ function RelationshipTracker() {
     const dates = (selected.conversationDays || []).filter(dayNeedsCondense).map(d => d.date);
     if (!dates.length) return;
     try {
-      const days = await condenseDays(selected.conversationDays, dates, selected.name, setNotice);
+      const days = await condenseDays(selected.conversationDays, dates, selected.name, setNotice, selected);
       await persist(peopleRef.current.map(p => p.id === selected.id
         ? { ...p, conversationDays: days, conversationLog: flattenDays(days) } : p));
       setNotice(dates.length + ' day' + (dates.length === 1 ? '' : 's') + ' tidied.');
@@ -7498,7 +7625,7 @@ function RelationshipTracker() {
     for (const day of todo) {
       setNotice('Summarising ' + (done + 1) + ' of ' + todo.length + '…');
       try {
-        const res = await summariseDay(day, selected.name);
+        const res = await summariseDay(day, selected.name, selected);
         if (res && (res.summary || res.facts.length)) {
           days = days.map(d => d.date === day.date
             ? {
@@ -7616,6 +7743,7 @@ function RelationshipTracker() {
         relStart: '', relEnd: '', relType: '', endReason: '', endDate: '', endNotes: '',
         origin: { ...withSource.origin, source: 'manual' },
         myRead: myReadFromFirstImpressions(newFirstImp),
+        sex: newPersonSex(newFirstImp),
       });
       await persist([entry, ...peopleRef.current]);
       setError('');
@@ -7812,7 +7940,7 @@ function RelationshipTracker() {
     let condensedNote = '';
     try {
       setChatProgress('Condensing the chat…');
-      days = await condenseDays(days, touched, target.name, setChatProgress);
+      days = await condenseDays(days, touched, target.name, setChatProgress, target);
     } catch (e) {
       if (e.code === 'NO_CREDIT' || e.code === 'NO_API_KEY' || e.code === 'BAD_API_KEY') condensedNote = ' ' + (friendlyExtractError(e) || '');
       days = days.map(d => touched.includes(d.date) ? condenseDayLocally(d) : d);
@@ -7951,6 +8079,7 @@ function RelationshipTracker() {
       phone: payload.phoneNumbers[0] || '',
       origin,
       myRead: myReadFromFirstImpressions(extra && extra.firstImpressions),
+      sex: newPersonSex(extra && extra.firstImpressions),
     });
     await persist([record, ...peopleRef.current]);
     // Read once the chat itself is saved, so the first read sees it.
@@ -8317,7 +8446,7 @@ function RelationshipTracker() {
                 </button>
                 <button onClick={() => askConfirm({
                   title: 'Delete ' + selected.name + '?',
-                  body: 'Everything held on her goes: profile, photos, the whole timeline, dates, your notes and your read.',
+                  body: 'Everything held on ' + PN(selected).her + ' goes: profile, photos, the whole timeline, dates, your notes and your read.',
                   detail: (() => {
                     const bits = [];
                     const dts = (selected.dates || []).length;
@@ -8326,9 +8455,9 @@ function RelationshipTracker() {
                     if (dts) bits.push(dts + ' date' + (dts === 1 ? '' : 's'));
                     if (days) bits.push(days + ' day' + (days === 1 ? '' : 's') + ' of messages');
                     if (phs) bits.push(phs + ' photo' + (phs === 1 ? '' : 's'));
-                    return bits.length ? 'This removes ' + bits.join(', ') + '. There is no undo, though a backup or the sync history can bring her back.' : 'There is no undo.';
+                    return bits.length ? 'This removes ' + bits.join(', ') + '. There is no undo, though a backup or the sync history can bring ' + PN(selected).her + ' back.' : 'There is no undo.';
                   })(),
-                  confirmLabel: 'Delete her record',
+                  confirmLabel: 'Delete ' + PN(selected).her_ + ' record',
                   run: () => removePerson(selected.id),
                 })} className="p-1.5 text-stone-500 hover:text-red-700 rounded focus:outline-none focus:ring-2 focus:ring-stone-900">
                   <Trash2 className="w-4 h-4" />
@@ -8353,6 +8482,7 @@ function RelationshipTracker() {
 
           {pendingSuggestions.length > 0 && (
             <DateSuggestions
+              person={selected}
               suggestions={pendingSuggestions}
               onAccept={acceptDateSuggestion}
               onDismiss={dismissDateSuggestion}
@@ -8360,6 +8490,7 @@ function RelationshipTracker() {
           )}
 
           <ConversationSection
+            person={selected}
             summary={selected.chatSummary || ''}
             chronology={buildChronology(selected)}
             onAddFiles={addConversationFromFiles}
@@ -8411,7 +8542,7 @@ function RelationshipTracker() {
             onClear={() => askConfirm({
               title: 'Clear this conversation?',
               body: 'Everything you have asked the coaches about ' + selected.name + ' is removed.',
-              detail: 'Her record, dates and messages are untouched.',
+              detail: PN(selected).Her_ + ' record, dates and messages are untouched.',
               confirmLabel: 'Clear it',
               run: clearCoachChat,
             })}
@@ -8443,7 +8574,7 @@ function RelationshipTracker() {
               onCrop={(ph) => setCropping(ph)}
               onDelete={(id) => askConfirm({
                 title: 'Delete this photo?',
-                body: 'It is removed from her record on every device once this syncs.',
+                body: 'It is removed from ' + PN(selected).her_ + ' record on every device once this syncs.',
                 confirmLabel: 'Delete photo',
                 run: () => deletePhoto(id),
               })}
@@ -8455,6 +8586,7 @@ function RelationshipTracker() {
 
         {contactNote && (
           <ContactNoteModal
+            person={selected}
             people={people}
             initial={contactNote}
             onCancel={() => setContactNote(null)}
@@ -8464,6 +8596,7 @@ function RelationshipTracker() {
         {showMyRead && (
           <MyReadModal
             myRead={selected.myRead}
+            person={selected}
             onCancel={() => setShowMyRead(false)}
             onSave={async (draft) => {
               await persist(peopleRef.current.map(p => p.id === selected.id ? { ...p, myRead: draft } : p));
@@ -8506,6 +8639,7 @@ function RelationshipTracker() {
         )}
         {showDateForm && (
           <DateFormModal
+            person={selected}
             form={dateForm} setForm={setDateForm} isNew={dateEditId === 'new'}
             people={people}
             onCancel={cancelDateForm} onSave={saveDateForm}
@@ -8769,11 +8903,16 @@ function RelationshipTracker() {
                           {p.coachRead.vibe}
                         </span>
                       )}
-                      {p.myRead && p.myRead.intention && p.myRead.intention !== Prefs.get().objective && (
-                        <span className="text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5">
-                          {intentionLabel(p.myRead.intention)}
-                        </span>
-                      )}
+                      {(() => {
+                        // Only when she has her own setting, different from the default.
+                        const own = ownIntentions(p.myRead);
+                        if (!own || own.join() === Prefs.get().objectives.join()) return null;
+                        return (
+                          <span className="text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5">
+                            {intentionsLabel(own)}
+                          </span>
+                        );
+                      })()}
                       {(p.coachRead.flags || []).length > 0 && (() => {
                         const reds = p.coachRead.flags.filter(f => f.signal === 'red').length;
                         const greens = p.coachRead.flags.filter(f => f.signal === 'green').length;
@@ -8943,8 +9082,9 @@ function Chip({ on, onClick, children, tag }) {
   );
 }
 
-function OriginFields({ origin, onChange, dateMet, onDate, knownChannels, detectedApp }) {
+function OriginFields({ origin, onChange, dateMet, onDate, knownChannels, detectedApp, person }) {
   const o = { ...emptyOrigin(), ...(origin || {}) };
+  const pn = PN(person);
   const usual = usualApp();
   const set = patch => onChange({ ...o, ...patch });
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
@@ -9003,13 +9143,13 @@ function OriginFields({ origin, onChange, dateMet, onDate, knownChannels, detect
       <div>
         <span className="block text-xs font-medium text-stone-600 mb-1">{isApp ? 'Who liked first?' : 'Who made the first move?'}</span>
         <div className="flex flex-wrap gap-1.5">
-          {[['her', 'She did'], ['me', 'I did'], ['mutual', 'Mutual']].map(([k, label]) => (
+          {[['her', pn.She + ' did'], ['me', 'I did'], ['mutual', 'Mutual']].map(([k, label]) => (
             <Chip key={k} on={o.firstMove === k} onClick={() => set({ firstMove: o.firstMove === k ? '' : k })}>{label}</Chip>
           ))}
         </div>
       </div>
       {o.firstMove === 'her' && isApp && (
-        <input value={o.opener} onChange={e => set({ opener: e.target.value })} placeholder="Her comment with the like (optional)"
+        <input value={o.opener} onChange={e => set({ opener: e.target.value })} placeholder={pn.Her_ + ' comment with the like (optional)'}
           className={inputCls} />
       )}
     </div>
@@ -9019,12 +9159,63 @@ function OriginFields({ origin, onChange, dateMet, onDate, knownChannels, detect
 // Asked whenever someone is added, so the coaches' first read has something of
 // his to go on. Both ratings are required; what he wants with her is optional
 // and falls back to the default in Settings.
+// Pick any outcomes that fit; more than one means "it depends on her". The
+// person-only choices (just friends, winding down) stand alone.
+function IntentionPicker({ value, onChange, allowSolo, person }) {
+  const keys = value || [];
+  const pn = PN(person);
+  const toggle = k => {
+    const opt = INTENTIONS.find(i => i.key === k);
+    if (opt.solo) return onChange(keys.includes(k) ? [] : [k]);
+    const base = keys.filter(x => OUTCOME_KEYS.includes(x));
+    onChange(normaliseIntentions(base.includes(k) ? base.filter(x => x !== k) : [...base, k]));
+  };
+  const shown = INTENTIONS.filter(i => allowSolo || !i.solo);
+  return (
+    <div className="space-y-1.5" data-intention-picker>
+      {shown.map(i => {
+        const on = keys.includes(i.key);
+        return (
+          <button key={i.key} type="button" onClick={() => toggle(i.key)} data-intention-key={i.key} aria-pressed={on ? 'true' : 'false'}
+            className={`w-full text-left border rounded-md px-3 py-2 flex items-start gap-2 ${on ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`}>
+            <span className={`mt-0.5 w-4 h-4 shrink-0 border rounded flex items-center justify-center ${on ? 'bg-stone-900 border-stone-900' : 'border-stone-400 bg-white'}`}>
+              {on && <Check className="w-3 h-3 text-white" />}
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-medium">{i.label}</span>
+              <span className="block text-xs text-stone-500">{i.blurb.replace(/\bshe\b/g, pn.she)}</span>
+            </span>
+          </button>
+        );
+      })}
+      {keys.length > 1 && <p className="text-[11px] text-stone-500" data-depends>More than one: it depends on {pn.her}. The coaches will say which {pn.she} looks likely to fit.</p>}
+    </div>
+  );
+}
+
+function SexPicker({ value, onChange, required }) {
+  return (
+    <div className="flex items-center gap-2" data-sex-picker>
+      {[['female', 'Woman'], ['male', 'Man']].map(([k, label]) => (
+        <Chip key={k} on={value === k} onClick={() => onChange(k)}>{label}</Chip>
+      ))}
+      {required && !value && <span className="text-[11px] text-amber-700">Required</span>}
+    </div>
+  );
+}
+
+// Asked whenever someone is added, so the coaches' first read has something of
+// his to go on. Both ratings are required; what he wants with her is optional
+// and falls back to the default in Settings. When he dates both men and women,
+// the person's sex is asked for too.
 function FirstImpressionsFields({ value, onChange, inPerson }) {
   const v = { ...emptyFirstImpressions(), ...(value || {}) };
   const set = patch => onChange({ ...v, ...patch });
   const prefs = Prefs.get();
-  const def = INTENTIONS.find(i => i.key === prefs.objective);
-  const [showOwn, setShowOwn] = useState(!!v.intention);
+  const askSex = prefs.seeking === 'both';
+  const pn = PN(askSex ? { sex: v.sex } : null);
+  const defLabel = intentionsLabel(prefs.objectives);
+  const [showOwn, setShowOwn] = useState(!!(v.intentions && v.intentions.length));
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
   const seeded = seedInterest(v.physical, v.profile);
   const row = (key, label, hint) => (
@@ -9039,26 +9230,30 @@ function FirstImpressionsFields({ value, onChange, inPerson }) {
   return (
     <div className="border border-stone-200 rounded-md p-3 space-y-2.5 bg-stone-50" data-first-impressions>
       <div className="text-xs font-semibold text-stone-600 uppercase tracking-wide">Your first impressions</div>
-      {row('physical', 'Physical attraction', inPerson ? 'From meeting her' : 'From her photos')}
-      {row('profile', 'Profile attraction', inPerson ? 'How she came across' : 'Her bio, prompts and what she put across')}
+      {askSex && (
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-sm text-stone-800">This is a <span className="text-red-700">*</span></div>
+          <SexPicker value={v.sex} onChange={sex => set({ sex })} required />
+        </div>
+      )}
+      {row('physical', 'Physical attraction', inPerson ? 'From meeting ' + pn.her : 'From ' + pn.her_ + ' photos')}
+      {row('profile', 'Profile attraction', inPerson ? 'How ' + pn.she + ' came across' : pn.Her_ + ' bio, prompts and what ' + pn.she + ' put across')}
       {seeded !== null && (
         <p className="text-[11px] text-stone-500">Your starting interest: {seeded}%. Adjust it any time under Where you stand.</p>
       )}
       <div className="pt-1 border-t border-stone-200">
         <div className="text-xs text-stone-600">
-          What you want: <strong>{def ? def.label : 'not set'}</strong>
-          {def ? ' (your default)' : ' — set a default in Settings'}
+          What you want: <strong>{defLabel || 'not set'}</strong>
+          {defLabel ? ' (your default)' : ' — set a default in Settings'}
         </div>
         {!showOwn ? (
           <button type="button" onClick={() => setShowOwn(true)} className="text-xs underline text-stone-600 mt-1">
-            Something different with her?
+            Something different with {pn.her}?
           </button>
         ) : (
           <div className="space-y-1.5 mt-1.5">
-            <select value={v.intention} onChange={e => set({ intention: e.target.value })} className={inputCls} aria-label="What you want with her">
-              <option value="">{def ? 'Same as my default' : 'No setting for her'}</option>
-              {INTENTIONS.map(i => <option key={i.key} value={i.key}>{i.label}</option>)}
-            </select>
+            <IntentionPicker value={v.intentions} onChange={intentions => set({ intentions })} allowSolo person={askSex ? { sex: v.sex } : null} />
+            <p className="text-[11px] text-stone-500">{(v.intentions || []).length ? '' : 'None ticked: your default applies.'}</p>
             <input value={v.intentionNote} onChange={e => set({ intentionNote: e.target.value })}
               placeholder="In your own words (optional)" className={inputCls} />
           </div>
@@ -9069,6 +9264,8 @@ function FirstImpressionsFields({ value, onChange, inPerson }) {
 }
 
 function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels, firstImp, setFirstImp }) {
+  const pn = PN(isNew ? (firstImp ? { sex: firstImp.sex } : null) : form);
+  const askSex = Prefs.get().seeking === 'both';
   return (
     <ModalShell title={isNew ? 'Add person' : 'Edit person'} onCancel={onCancel} onSave={onSave}>
       <ScreenshotImport
@@ -9093,6 +9290,7 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
           className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
       </Field>
       <OriginFields
+        person={isNew ? (firstImp ? { sex: firstImp.sex } : null) : form}
         origin={form.origin}
         onChange={o => setForm(f => ({ ...f, origin: o, originTouched: true }))}
         dateMet={form.dateMet}
@@ -9107,9 +9305,14 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
       {isNew ? (<>
         <FirstImpressionsFields value={firstImp} onChange={setFirstImp}
           inPerson={!!(form.origin && form.origin.how === 'in person')} />
-        <p className="text-xs text-stone-500">She starts as a <strong>New match</strong>, and the coaches give their first read as soon as she is saved.</p>
+        <p className="text-xs text-stone-500">{pn.She} starts as a <strong>New match</strong>, and the coaches give their first read as soon as {pn.she} is saved.</p>
       </>) : (<>
-      <Field label="Stage" hint="New match = matched, nothing said yet. Crossed paths = met in person, no way to follow up but bumping into her again. Moves to Dating automatically once a date is marked Completed. Friend-zoned = still in your life, romantically closed.">
+        {askSex && (
+          <Field label="This is a">
+            <SexPicker value={form.sex} onChange={sex => setForm(f => ({ ...f, sex }))} />
+          </Field>
+        )}
+      <Field label="Stage" hint={"New match = matched, nothing said yet. Crossed paths = met in person, no way to follow up but bumping into " + pn.her + " again. Moves to Dating automatically once a date is marked Completed. Friend-zoned = still in your life, romantically closed."}>
         <select value={form.stage} onChange={e => setForm(f => ({ ...f, stage: e.target.value }))}
           onFocus={focusScroll} style={fieldScrollMargin}
           className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900">
@@ -9122,7 +9325,7 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
         return start ? (
           <p className="text-xs text-stone-500" data-period>
             {formatShortDate(start)} – {end ? formatShortDate(end) : 'now'} · {formatSpanDetailed(form)}.
-            {' '}Worked out from the date above, her chats and dates{form.stage === 'Ended' ? ' and the end date' : ''} — it updates by itself.
+            {' '}Worked out from the date above, {pn.her_} chats and dates{form.stage === 'Ended' ? ' and the end date' : ''} — it updates by itself.
           </p>
         ) : null;
       })()}
@@ -9169,7 +9372,8 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
 
 // ---------- Date form ----------
 
-function DateFormModal({ form, setForm, isNew, onCancel, onSave, onAddToCalendar, people }) {
+function DateFormModal({ form, setForm, isNew, onCancel, onSave, onAddToCalendar, people, person }) {
+  const pn = PN(person);
   const avg = overallAvg(form);
   return (
     <ModalShell title={isNew ? 'Add date' : 'Edit date'} onCancel={onCancel} onSave={onSave}>
@@ -9187,7 +9391,7 @@ function DateFormModal({ form, setForm, isNew, onCancel, onSave, onAddToCalendar
             : f.status,
           notes: [f.notes, fields.activity && !f.notes ? fields.activity : '', fields.summary || '',
             fields.dayText && !fields.proposedDate ? 'Day mentioned: ' + fields.dayText : '',
-            fields.proposedBy ? 'Suggested by ' + (fields.proposedBy === 'me' ? 'me' : 'her') : '']
+            fields.proposedBy ? 'Suggested by ' + (fields.proposedBy === 'me' ? 'me' : pn.her) : '']
             .filter(Boolean).join('\n'),
         }))}
       />
@@ -9263,11 +9467,11 @@ function DateFormModal({ form, setForm, isNew, onCancel, onSave, onAddToCalendar
       )}
 
       {form.status === 'Cancelled' && (
-        <Field label="Who cancelled?" hint="It matters — two cancellations from her side is an answer in itself">
+        <Field label="Who cancelled?" hint={'It matters — two cancellations from ' + pn.her_ + ' side is an answer in itself'}>
           <select value={form.cancelledBy || ''} onChange={e => setForm(f => ({ ...f, cancelledBy: e.target.value }))}
             className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900">
             <option value="">Not recorded</option>
-            {CANCELLED_BY.map(c => <option key={c} value={c}>{c}</option>)}
+            {CANCELLED_BY.map(c => <option key={c} value={c}>{cancelledByLabel(c, person)}</option>)}
           </select>
         </Field>
       )}
@@ -9293,11 +9497,11 @@ function DateFormModal({ form, setForm, isNew, onCancel, onSave, onAddToCalendar
 
       <Field
         label={form.status === 'Upcoming' ? 'Notes' : 'How it went — your record'}
-        hint={form.status === 'Upcoming' ? null : 'Nothing about the date itself is captured anywhere else. What she said, how she was, what you made of it.'}
+        hint={form.status === 'Upcoming' ? null : 'Nothing about the date itself is captured anywhere else. What ' + pn.she + ' said, how ' + pn.she + ' was, what you made of it.'}
       >
         <textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))}
           onFocus={focusScroll} style={fieldScrollMargin} rows={form.status === 'Upcoming' ? 3 : 7}
-          placeholder={form.status === 'Upcoming' ? '' : 'What she talked about, how she was with you, anything that landed or jarred, what you want to remember.'}
+          placeholder={form.status === 'Upcoming' ? '' : 'What ' + pn.she + ' talked about, how ' + pn.she + ' was with you, anything that landed or jarred, what you want to remember.'}
           className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
       </Field>
     </ModalShell>
@@ -9305,6 +9509,7 @@ function DateFormModal({ form, setForm, isNew, onCancel, onSave, onAddToCalendar
 }
 
 function DuplicateNameModal({ info, onCancel, onOverwrite, onCreateNew }) {
+  const pn = PN(info && info.match);
   const { match, record } = info;
   const [newName, setNewName] = useState(record.name);
   const dateCount = (match.dates || []).length;
@@ -9323,7 +9528,7 @@ function DuplicateNameModal({ info, onCancel, onOverwrite, onCreateNew }) {
         </p>
         <button onClick={onOverwrite}
           className="mt-3 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800">
-          Update her profile
+          Update {pn.her_} profile
         </button>
         <p className="text-[11px] text-stone-400 mt-1">Refreshes the profile details and adds the new photos. Dates and conversation are untouched.</p>
 
@@ -9518,7 +9723,7 @@ function MyReadCard({ myRead: raw, coachRead, onEdit, person }) {
 
       {empty ? (
         <p className="text-sm text-stone-500">
-          The coach knows what she is doing but nothing about what you want. Two minutes here and the advice gets a lot sharper.
+          The coach knows what {PN(person).she} is doing but nothing about what you want. Two minutes here and the advice gets a lot sharper.
         </p>
       ) : (
         <div className="space-y-2">
@@ -9526,7 +9731,7 @@ function MyReadCard({ myRead: raw, coachRead, onEdit, person }) {
             <div className="text-sm" data-objective={objective.source}>
               <span className="text-stone-500">What you want: </span>
               <span className="font-medium text-stone-900">{objective.label}</span>
-              <span className="text-xs text-stone-400">{objective.source === 'own' ? ' · set for her' : ' · your default'}</span>
+              <span className="text-xs text-stone-400">{objective.source === 'own' ? ' · set for ' + PN(person).her : ' · your default'}</span>
               {objective.note && <div className="text-xs text-stone-600 mt-0.5">{objective.note}</div>}
             </div>
           )}
@@ -9553,10 +9758,10 @@ function MyReadCard({ myRead: raw, coachRead, onEdit, person }) {
               {gap !== null && (
                 <p className={`text-xs mt-1 ${Math.abs(gap) <= 15 ? 'text-stone-500' : gap > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
                   {Math.abs(gap) <= 15
-                    ? 'Roughly level with her ' + hers + '%.'
+                    ? 'Roughly level with ' + PN(person).her_ + ' ' + hers + '%.'
                     : gap > 0
-                      ? 'You are ' + gap + ' points keener than she is. That is the gap to close by doing less, not more.'
-                      : 'She is ' + Math.abs(gap) + ' points keener than you. Worth deciding what you actually want here.'}
+                      ? 'You are ' + gap + ' points keener than ' + PN(person).she + ' is. That is the gap to close by doing less, not more.'
+                      : PN(person).She + ' is ' + Math.abs(gap) + ' points keener than you. Worth deciding what you actually want here.'}
                 </p>
               )}
             </div>
@@ -9564,7 +9769,7 @@ function MyReadCard({ myRead: raw, coachRead, onEdit, person }) {
 
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1">
             {r.attraction > 0 && !r.attractionPhysical && !r.attractionProfile && <div className="text-sm"><span className="text-stone-500">Attraction: </span>{r.attraction}/5</div>}
-            {r.enjoyment > 0 && <div className="text-sm"><span className="text-stone-500">Her company: </span>{r.enjoyment}/5</div>}
+            {r.enjoyment > 0 && <div className="text-sm"><span className="text-stone-500">{PN(person).Her_} company: </span>{r.enjoyment}/5</div>}
             {r.travel && <div className="text-sm"><span className="text-stone-500">Travel: </span>{r.travel}</div>}
             {r.schedules && <div className="text-sm col-span-2"><span className="text-stone-500">Schedules: </span>{r.schedules}</div>}
             {r.lifeFit && <div className="text-sm col-span-2"><span className="text-stone-500">Fit with your life: </span>{r.lifeFit}</div>}
@@ -9593,8 +9798,9 @@ function MyReadCard({ myRead: raw, coachRead, onEdit, person }) {
   );
 }
 
-function MyReadModal({ myRead, onCancel, onSave }) {
-  const [d, setD] = useState(() => ({ ...emptyMyRead(), ...(myRead || {}) }));
+function MyReadModal({ myRead, onCancel, onSave, person }) {
+  const [d, setD] = useState(() => ({ ...emptyMyRead(), ...(myRead || {}), intentions: ownIntentions(myRead), intention: '' }));
+  const pn = PN(person);
   const set = (k, v) => setD(x => ({ ...x, [k]: v }));
   // Splitting on every keystroke ate spaces and newlines, so the raw text is
   // held as typed and only split when saving.
@@ -9602,35 +9808,26 @@ function MyReadModal({ myRead, onCancel, onSave }) {
   // Until he moves the interest slider himself, it follows his attraction ratings.
   const commit = () => onSave(reseedInterest({ ...d, intentionNote: (d.intentionNote || '').trim(), flags: flagsText.split('\n').map(t => t.trim()).filter(Boolean) }));
   const prefs = Prefs.get();
-  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  const defLabel = intentionsLabel(prefs.objectives);
+  const followsDefault = !(d.intentions && d.intentions.length);
   const seededNow = d.interestSource !== 'manual' ? seedInterest(d.attractionPhysical, d.attractionProfile) : null;
   const shownInterest = seededNow !== null ? seededNow : d.interest;
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
 
   return (
     <ModalShell title="Where you stand" onCancel={onCancel} onSave={commit}>
-      <Field label="What do you want here?" hint="Be honest — the advice changes completely">
-        <div className="space-y-1.5">
-          <button type="button" onClick={() => set('intention', '')} data-use-default
-            className={`w-full text-left border rounded-md px-3 py-2 ${
-              !d.intention ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'
-            }`}>
-            <div className="text-sm font-medium">{def ? 'My default — ' + def.label : 'My default (not set yet)'}</div>
-            <div className="text-xs text-stone-500">{def ? 'What you set in Settings for everyone.' : 'Set what you want from dating in Settings, and it applies to everyone.'}</div>
-          </button>
-          {INTENTIONS.map(i => (
-            <button key={i.key} type="button" onClick={() => set('intention', i.key)}
-              className={`w-full text-left border rounded-md px-3 py-2 ${
-                d.intention === i.key ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'
-              }`}>
-              <div className="text-sm font-medium">{i.label}</div>
-              <div className="text-xs text-stone-500">{i.blurb}</div>
-            </button>
-          ))}
-        </div>
-      </Field>
+      <div>
+        <div className="text-sm font-medium text-stone-700 mb-0.5">What do you want here?</div>
+        <div className="text-xs text-stone-500 mb-1.5">Be honest — the advice changes completely. Tick any that fit.</div>
+        <button type="button" onClick={() => set('intentions', null)} data-use-default aria-pressed={followsDefault ? 'true' : 'false'}
+          className={`w-full text-left border rounded-md px-3 py-2 mb-1.5 ${followsDefault ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`}>
+          <div className="text-sm font-medium">{defLabel ? 'My default — ' + defLabel : 'My default (not set yet)'}</div>
+          <div className="text-xs text-stone-500">{defLabel ? 'What you set in Settings for everyone.' : 'Set what you want from dating in Settings, and it applies to everyone.'}</div>
+        </button>
+        <IntentionPicker value={d.intentions || []} onChange={keys => set('intentions', keys.length ? keys : null)} allowSolo person={person} />
+      </div>
 
-      <Field label="In your own words, with her (optional)">
+      <Field label={'In your own words, with ' + pn.her + ' (optional)'}>
         <input value={d.intentionNote} onChange={e => set('intentionNote', e.target.value)}
           onFocus={focusScroll} style={fieldScrollMargin} className={inputCls} />
       </Field>
@@ -9638,7 +9835,7 @@ function MyReadModal({ myRead, onCancel, onSave }) {
       <div className="space-y-2">
         <Stars label="Physical attraction" value={d.attractionPhysical} onChange={v => set('attractionPhysical', v)} />
         <Stars label="Profile attraction" value={d.attractionProfile} onChange={v => set('attractionProfile', v)} />
-        <Stars label="How much you enjoy her company" value={d.enjoyment} onChange={v => set('enjoyment', v)} />
+        <Stars label={'How much you enjoy ' + pn.her_ + ' company'} value={d.enjoyment} onChange={v => set('enjoyment', v)} />
       </div>
 
       <Field label="Your interest level" hint={seededNow !== null
@@ -9653,7 +9850,7 @@ function MyReadModal({ myRead, onCancel, onSave }) {
         </div>
       </Field>
 
-      <Field label="Travel to see her">
+      <Field label={'Travel to see ' + pn.her}>
         <select value={d.travel} onChange={e => set('travel', e.target.value)} className={inputCls}>
           <option value="">Not set</option>
           {TRAVEL_OPTIONS.map(t => <option key={t} value={t}>{t}</option>)}
@@ -9679,7 +9876,7 @@ function MyReadModal({ myRead, onCancel, onSave }) {
       <Field label="Things you have clocked" hint="One per line — anything that gave you pause">
         <textarea value={flagsText} rows={3} onFocus={focusScroll} style={fieldScrollMargin}
           onChange={e => setFlagsText(e.target.value)}
-          placeholder={'Still talks about her ex\nCancelled twice'}
+          placeholder={'Still talks about ' + pn.her_ + ' ex\nCancelled twice'}
           className={inputCls} />
       </Field>
       <Field label="Anything else">
@@ -10157,7 +10354,7 @@ function ProfileEditModal({ profile, onCancel, onSave }) {
   );
 }
 
-function DateSuggestions({ suggestions, onAccept, onDismiss }) {
+function DateSuggestions({ suggestions, onAccept, onDismiss, person }) {
   const [drafts, setDrafts] = useState({});
   const get = sug => ({ ...sug, ...(drafts[sug.key] || {}) });
   const set = (sug, field, v) => setDrafts(d => ({ ...d, [sug.key]: { ...(d[sug.key] || {}), [field]: v } }));
@@ -10180,7 +10377,7 @@ function DateSuggestions({ suggestions, onAccept, onDismiss }) {
               )}
               <div className="flex items-center gap-2 mb-2 text-[10px] uppercase tracking-wide">
                 <span className="bg-emerald-50 text-emerald-800 rounded-full px-2 py-0.5">{d.status}</span>
-                {d.proposedBy && <span className="text-stone-400">suggested by {d.proposedBy === 'me' ? 'me' : 'her'}</span>}
+                {d.proposedBy && <span className="text-stone-400">suggested by {d.proposedBy === 'me' ? 'me' : PN(person).her}</span>}
                 {d.dayText && <span className="text-stone-400">"{d.dayText}"</span>}
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -10483,7 +10680,7 @@ function readPercent(progress) {
 // How many timeline entries the person page shows before "Show earlier".
 const TIMELINE_RECENT = 5;
 
-function ConversationSection({ chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes, onMoveDay, personName, onAddDate, onDeleteDate, dateLabels }) {
+function ConversationSection({ person, chronology, summary, progress, onAddFiles, onDelete, onClear, onEditDate, onAddContact, onEditContact, needsSummary, onSummarise, dateNotes, onMoveDay, personName, onAddDate, onDeleteDate, dateLabels }) {
   const allItems = chronology || [];
   const [busy, setBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -10635,6 +10832,7 @@ function ConversationSection({ chronology, summary, progress, onAddFiles, onDele
 
       {fullChat && (
         <FullChatScreen
+          person={person}
           name={personName}
           summary={summary}
           days={chatDays}
@@ -10690,7 +10888,7 @@ function ChatDayCard({ day, isLatest, onOpen }) {
 
 // Everything the chat import kept, day by day, newest first: the full notes,
 // the message-by-message lines, and the tools to fix a day.
-function FullChatScreen({ name, summary, days, openAt, onClose, onDelete, onMoveDay, onClear }) {
+function FullChatScreen({ person, name, summary, days, openAt, onClose, onDelete, onMoveDay, onClear }) {
   const [openLines, setOpenLines] = useState({});
   const [moving, setMoving] = useState(null);
   const list = [...(days || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -10702,7 +10900,7 @@ function FullChatScreen({ name, summary, days, openAt, onClose, onDelete, onMove
   return (
     <div className="fixed inset-0 bg-white z-50 overflow-y-auto" data-full-chat>
       <div className="sticky top-0 bg-white border-b border-stone-200 px-4 py-3 flex items-center justify-between z-10">
-        <h3 className="font-serif text-lg">Chat with {name || 'her'}</h3>
+        <h3 className="font-serif text-lg">Chat with {name || PN(person).her}</h3>
         <button onClick={onClose} className="text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-3 py-1 hover:bg-stone-100">Done</button>
       </div>
       <div className="max-w-2xl mx-auto p-4 space-y-3">
@@ -10710,8 +10908,8 @@ function FullChatScreen({ name, summary, days, openAt, onClose, onDelete, onMove
         {list.map(day => {
           const key = day.date || 'undated';
           const groups = [
-            ['She told you', day.sheShared || []],
-            ['You told her', day.iShared || []],
+            [PN(person).She + ' told you', day.sheShared || []],
+            ['You told ' + PN(person).her, day.iShared || []],
             ['Agreed', day.agreed || []],
             ['Notes', (day.facts || []).filter(f => !(day.sheShared || []).includes(f) && !(day.iShared || []).includes(f) && !(day.agreed || []).includes(f))],
           ].filter(g => g[1].length);
@@ -10772,7 +10970,7 @@ function FullChatScreen({ name, summary, days, openAt, onClose, onDelete, onMove
                     <div className="mt-2 space-y-1 border-t border-stone-200 pt-2">
                       {day.points.map(p => (
                         <div key={p.id} className="flex items-start gap-2 text-sm">
-                          <span className={`text-[10px] font-semibold uppercase tracking-wide shrink-0 w-7 pt-0.5 ${p.from === 'me' ? 'text-stone-400' : 'text-emerald-700'}`}>{p.from === 'me' ? 'Me' : 'She'}</span>
+                          <span className={`text-[10px] font-semibold uppercase tracking-wide shrink-0 w-7 pt-0.5 ${p.from === 'me' ? 'text-stone-400' : 'text-emerald-700'}`}>{p.from === 'me' ? 'Me' : PN(person).She}</span>
                           <span className="text-stone-700 flex-1 min-w-0">{p.point}</span>
                           {p.timeLabel && <span className="text-[10px] text-stone-300 pt-1 shrink-0">{p.timeLabel}</span>}
                           <button onClick={() => onDelete(p.id)} aria-label="Delete line" className="p-0.5 text-stone-300 hover:text-red-700 shrink-0">
@@ -10820,7 +11018,8 @@ function ContactTimelineCard({ entry, isLatest, onEdit }) {
   );
 }
 
-function ContactNoteModal({ initial, onCancel, onSave, people }) {
+function ContactNoteModal({ initial, onCancel, onSave, people, person }) {
+  const pn = PN(person);
   const [type, setType] = useState((initial && initial.type) || 'Phone call');
   const [date, setDate] = useState((initial && initial.date) || TODAY());
   const [text, setText] = useState((initial && initial.text) || '');
@@ -10836,7 +11035,7 @@ function ContactNoteModal({ initial, onCancel, onSave, people }) {
       <div className="grid grid-cols-2 gap-2">
         <Field label="What was it">
           <select value={type} onChange={e => setType(e.target.value)} className={inputCls}>
-            {CONTACT_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+            {CONTACT_TYPES.map(t => <option key={t} value={t}>{contactTypeLabel(t, person)}</option>)}
           </select>
         </Field>
         <Field label="When">
@@ -10853,10 +11052,10 @@ function ContactNoteModal({ initial, onCancel, onSave, people }) {
         </>
       )}
 
-      <Field label="What happened — your record" hint="Nothing else captures this. What was said, how she was, anything arranged.">
+      <Field label="What happened — your record" hint={'Nothing else captures this. What was said, how ' + pn.she + ' was, anything arranged.'}>
         <textarea value={text} onChange={e => setText(e.target.value)} rows={7}
           onFocus={focusScroll} style={fieldScrollMargin}
-          placeholder="Rang her after work — 40 minutes, easy going. She brought up the trip to Donegal herself and asked when I was free."
+          placeholder={'Rang ' + pn.her + ' after work — 40 minutes, easy going. ' + pn.She + ' brought up the trip to Donegal ' + pn.herself + ' and asked when I was free.'}
           className={inputCls} />
       </Field>
     </ModalShell>
@@ -11164,15 +11363,15 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
         if (byPhoto) {
           setTarget(byPhoto.person.id);
           setMatchNote('Same photo' + (byPhoto.count === 1 ? '' : 's') + ' as ' + byPhoto.person.name
-            + ', who you already have — reviewing this as an update to her. Pick "New person" if that is wrong.');
+            + ', who you already have — reviewing this as an update to ' + PN(byPhoto.person).her + '. Pick "New person" if that is wrong.');
         } else if (byName) {
           const comparable = (byName.person.photos || []).length > 0 && extractedPhotos.some(ph => !ph.noFace);
           if (comparable) {
             setTarget('new');
-            setMatchNote('You already have a ' + byName.person.name + ', but none of her photos match these, so this is treated as someone new. Pick "Existing person" if it is her.');
+            setMatchNote('You already have a ' + byName.person.name + ', but none of ' + PN(byName.person).her_ + ' photos match these, so this is treated as someone new. Pick "Existing person" if it is ' + PN(byName.person).her + '.');
           } else {
             setTarget(byName.person.id);
-            setMatchNote('Looks like ' + byName.person.name + ', who you already have — reviewing this as an update to her. Pick "New person" if that is wrong.');
+            setMatchNote('Looks like ' + byName.person.name + ', who you already have — reviewing this as an update to ' + PN(byName.person).her + '. Pick "New person" if that is wrong.');
           }
         } else {
           setTarget('new');
@@ -11277,6 +11476,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
         ...form, stage: 'New match',
         origin: { ...origin, source: openedWith.source || 'profile' },
         myRead: myReadFromFirstImpressions(firstImp),
+        sex: newPersonSex(firstImp),
         profile, photos: trimmed, profilePhotoId: chosenId,
       }),
       more,
@@ -11484,6 +11684,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
                     {facts.length > 0 && <p className="text-xs text-stone-500 mt-1">{facts.join(' · ')}</p>}
                   </Field>
                   <OriginFields
+                    person={{ sex: firstImp.sex }}
                     origin={origin}
                     onChange={setOrigin}
                     dateMet={form.dateMet}
@@ -11493,7 +11694,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
                   />
                   <FirstImpressionsFields value={firstImp} onChange={setFirstImp} inPerson={origin.how === 'in person'} />
                   {errMsg && <p className="text-xs text-red-700" data-first-imp-error>{errMsg}</p>}
-                  <p className="text-xs text-stone-500">She's added as a <strong>New match</strong>, and the coaches give their first read as soon as she is saved.</p>
+                  <p className="text-xs text-stone-500">{PN({ sex: firstImp.sex }).She} is added as a <strong>New match</strong>, and the coaches give their first read as soon as {PN({ sex: firstImp.sex }).she} is saved.</p>
                 </>
               )}
 
@@ -11579,7 +11780,7 @@ function ProfileImportModal({ onCancel, onCreate, onOverwrite, existingPeople, k
           {phase === 'review' && (
             <button onClick={handleCreate} disabled={reviewBusy}
               className="flex-1 flex items-center justify-center gap-1.5 bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-60">
-              <Check className="w-4 h-4" /> {reviewBusy ? 'Checking against her saved record…' : queue.length > 1 && qIndex < queue.length - 1
+              <Check className="w-4 h-4" /> {reviewBusy ? 'Checking against the saved record…' : queue.length > 1 && qIndex < queue.length - 1
                 ? 'Save & next'
                 : target !== 'new' ? 'Add to ' + ((existingPeople.find(p => p.id === target) || {}).name || 'person') : 'Add as new match'}
             </button>
@@ -11679,7 +11880,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
     let targetId = personId;
     let label = '';
     if (mode === 'new') {
-      if (!newName.trim()) { setErrMsg('Give her a name first.'); return; }
+      if (!newName.trim()) { setErrMsg('Give ' + PN({ sex: newFirstImp.sex }).her + ' a name first.'); return; }
       const missing = firstImpressionsMissing(newFirstImp);
       if (missing) { setErrMsg(missing); return; }
       setErrMsg('');
@@ -11842,6 +12043,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
                     <input value={newName} onChange={e => setNewName(e.target.value)} onFocus={focusScroll} style={fieldScrollMargin} className={selectCls} />
                   </Field>
                   <OriginFields
+                    person={{ sex: newFirstImp.sex }}
                     origin={newOrigin}
                     onChange={setNewOrigin}
                     dateMet={newDateMet}
@@ -11850,7 +12052,7 @@ function ChatImportModal({ people, onCommit, onCreatePerson, onClose, initialFil
                     detectedApp={isDatingApp(payload.appName) ? payload.appName : ''}
                   />
                   <FirstImpressionsFields value={newFirstImp} onChange={setNewFirstImp} inPerson={newOrigin.how === 'in person'} />
-                  <p className="text-xs text-stone-500">She's added as a <strong>New match</strong>, and the coaches give their first read once this chat is saved.</p>
+                  <p className="text-xs text-stone-500">{PN({ sex: newFirstImp.sex }).She} is added as a <strong>New match</strong>, and the coaches give their first read once this chat is saved.</p>
                 </>
               )}
 
@@ -11915,10 +12117,15 @@ function ObjectivePanel({ onChanged }) {
   const [note, setNote] = useState(() => Prefs.get().objectiveNote);
   const [savedNote, setSavedNote] = useState(false);
 
-  function choose(key) {
-    setP(Prefs.set({ objective: key }));
+  function choose(keys) {
+    setP(Prefs.set({ objectives: keys }));
     if (onChanged) onChanged();
   }
+  function setAbout(patch) {
+    setP(Prefs.set(patch));
+    if (onChanged) onChanged();
+  }
+  const pn = PN(null);
   function saveNote() {
     if (note.trim() === (p.objectiveNote || '')) return;
     setP(Prefs.set({ objectiveNote: note.trim() }));
@@ -11929,22 +12136,37 @@ function ObjectivePanel({ onChanged }) {
 
   return (
     <div className="mt-6 pt-4 border-t border-stone-200" data-objective-panel>
+      <h4 className="text-sm font-semibold text-stone-700 mb-1">About you</h4>
+      <div className="space-y-2 mb-4" data-about-you>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-sm text-stone-700">You are a</span>
+          <div className="flex gap-1.5" data-user-sex>
+            {[['man', 'Man'], ['woman', 'Woman']].map(([k, label]) => (
+              <Chip key={k} on={p.userSex === k} onClick={() => setAbout({ userSex: k })}>{label}</Chip>
+            ))}
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-sm text-stone-700">You date</span>
+          <div className="flex gap-1.5" data-seeking>
+            {[['women', 'Women'], ['men', 'Men'], ['both', 'Both']].map(([k, label]) => (
+              <Chip key={k} on={p.seeking === k} onClick={() => setAbout({ seeking: k })}>{label}</Chip>
+            ))}
+          </div>
+        </div>
+        <p className="text-[11px] text-stone-500">
+          Sets the pronouns in the app and in everything the coaches write.
+          {p.seeking === 'both' ? ' You will be asked for each new person, and can set it on anyone under Edit.' : ''}
+        </p>
+      </div>
+
       <h4 className="text-sm font-semibold text-stone-700 mb-1">What you want from dating</h4>
       <p className="text-xs text-stone-500 mb-2">
-        Applies to everyone you add, and the coaches judge every read against it. Change it for one person under
-        Where you stand on her page. Synced to your other devices.
+        Tick everything you would be glad of. More than one means it depends on the person — the coaches then
+        say which one each person looks likely to fit. Applies to everyone you add; change it for one person under
+        Where you stand on {pn.her_} page. Synced to your other devices.
       </p>
-      <div className="space-y-1.5">
-        {INTENTIONS.filter(i => DEFAULT_OBJECTIVE_KEYS.includes(i.key)).map(i => (
-          <button key={i.key} type="button" onClick={() => choose(i.key)} data-objective-key={i.key}
-            className={`w-full text-left border rounded-md px-3 py-2 ${
-              p.objective === i.key ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'
-            }`}>
-            <div className="text-sm font-medium">{i.label}</div>
-            <div className="text-xs text-stone-500">{i.blurb}</div>
-          </button>
-        ))}
-      </div>
+      <IntentionPicker value={p.objectives} onChange={choose} />
       <label className="block mt-2">
         <span className="block text-xs font-medium text-stone-600 mb-1">In your own words (optional)</span>
         <textarea value={note} onChange={e => setNote(e.target.value)} onBlur={saveNote} rows={2}
@@ -11955,13 +12177,13 @@ function ObjectivePanel({ onChanged }) {
         {savedNote && <span className="text-xs text-emerald-700">Saved</span>}
         <button type="button" onClick={saveNote} className="text-xs font-medium border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100">Save words</button>
       </div>
-      {!p.objective && (
+      {!p.objectives.length && (
         <p className="text-xs text-amber-700 mt-1">Not set yet. Until it is, the coaches don't know what good looks like for you.</p>
       )}
 
       <h4 className="text-sm font-semibold text-stone-700 mt-4 mb-1">Your usual app</h4>
       <p className="text-xs text-stone-500 mb-2">
-        Filled in for anyone you add, unless her screenshot clearly shows another app. You can still change it each time.
+        Filled in for anyone you add, unless {pn.her_} screenshot clearly shows another app. You can still change it each time.
       </p>
       <div className="flex flex-wrap gap-1.5" data-usual-app>
         {[...DATING_APPS, 'None'].map(a => {
@@ -13509,6 +13731,13 @@ const DATE_STATUSES = ['Upcoming', 'Completed', 'Proposed', 'Cancelled', 'No sho
 const END_REASONS = ['Ghosted', 'They ended it', 'I ended it', 'Mutual', 'Moved away', 'Other'];
 // Stored as the party, so it reads correctly wherever it is shown.
 const CANCELLED_BY = ['She did', 'I did', 'Both / circumstances', 'Unspecified'];
+// Stored values stay as they are; what is shown follows the person's pronouns.
+function cancelledByLabel(v, person) {
+  return v === 'She did' ? PN(person).She + ' did' : v;
+}
+function contactTypeLabel(v, person) {
+  return v === 'Saw her in person' ? 'Saw ' + PN(person).her + ' in person' : v;
+}
 const COMMON_CHANNELS = ['Hinge', 'Tinder', 'Bumble', 'In person', 'Through friends', 'Work', 'Other'];
 
 // ---------- How it started ----------
@@ -13595,7 +13824,8 @@ function originSummary(person) {
   const o = person && person.origin || {};
   const parts = [];
   if (o.how === 'app') parts.push('Matched on ' + (canonicalApp(o.app) || 'a dating app'));else if (o.how === 'in person') parts.push('Met in person' + (o.where ? ' — ' + o.where : ''));else if (o.how === 'introduced') parts.push('Introduced' + (o.introducedBy ? ' by ' + o.introducedBy : ''));else if (o.how === 'social') parts.push('Connected on ' + (o.where || 'social media'));else if (o.how === 'other') parts.push(o.where || 'Other');else if (person && person.meetingChannel) parts.push('Met through ' + person.meetingChannel);
-  if (o.firstMove === 'her') parts.push(o.how === 'app' ? 'she liked you first' : 'she made the first move');else if (o.firstMove === 'me') parts.push(o.how === 'app' ? 'you liked her first' : 'you made the first move');else if (o.firstMove === 'mutual') parts.push('mutual');
+  const pn = PN(person);
+  if (o.firstMove === 'her') parts.push(o.how === 'app' ? pn.she + ' liked you first' : pn.she + ' made the first move');else if (o.firstMove === 'me') parts.push(o.how === 'app' ? 'you liked ' + pn.her + ' first' : 'you made the first move');else if (o.firstMove === 'mutual') parts.push('mutual');
   return parts.join(' · ');
 }
 function mergeOrigin(a, b) {
@@ -13740,7 +13970,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-07 12:23 GMT';
+const BUILD_STAMP = '2026-12-07 16:40 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -14086,9 +14316,12 @@ const Prefs = {
   // The usual app is Bumble until he picks another (or "none") in Settings.
   empty() {
     return {
+      objectives: [],
       objective: '',
       objectiveNote: '',
       usualApp: 'Bumble',
+      userSex: 'man',
+      seeking: 'women',
       updatedAt: ''
     };
   },
@@ -14096,8 +14329,13 @@ const Prefs = {
     try {
       const raw = JSON.parse(Local.get(this.KEY) || 'null');
       if (!raw || typeof raw !== 'object') return this.empty();
+      // The default can only be outcomes: "just friends" and "winding down" are about one person.
+      const objectives = normaliseIntentions(Array.isArray(raw.objectives) ? raw.objectives : null, Array.isArray(raw.objectives) ? '' : raw.objective).filter(k => OUTCOME_KEYS.includes(k));
       return {
+        objectives,
         objective: typeof raw.objective === 'string' ? raw.objective : '',
+        userSex: raw.userSex === 'woman' ? 'woman' : 'man',
+        seeking: ['women', 'men', 'both'].includes(raw.seeking) ? raw.seeking : 'women',
         objectiveNote: typeof raw.objectiveNote === 'string' ? raw.objectiveNote : '',
         usualApp: typeof raw.usualApp === 'string' ? raw.usualApp : 'Bumble',
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : ''
@@ -14121,6 +14359,9 @@ const Prefs = {
     const mine = this.get();
     if (mine.updatedAt && mine.updatedAt >= remote.updatedAt) return false;
     Local.set(this.KEY, JSON.stringify({
+      objectives: Array.isArray(remote.objectives) ? remote.objectives : undefined,
+      userSex: remote.userSex,
+      seeking: remote.seeking,
       objective: String(remote.objective || ''),
       objectiveNote: String(remote.objectiveNote || ''),
       usualApp: typeof remote.usualApp === 'string' ? remote.usualApp : 'Bumble',
@@ -14964,6 +15205,8 @@ function backfillPerson(p) {
     out.relEndSource = '';
   }
   if (out.endDateSource === undefined) out.endDateSource = out.endDate ? 'manual' : '';
+  // Everyone recorded before sex could be set was a woman.
+  if (out.sex !== 'female' && out.sex !== 'male') out.sex = 'female';
   return out;
 }
 
@@ -15073,7 +15316,7 @@ function dayNeedsCondense(day) {
 
 // Condense the given dates of a person's days. Highlights already kept on
 // earlier days are passed along, so the same fact is not "remembered" twice.
-async function condenseDays(days, dates, personName, onProgress) {
+async function condenseDays(days, dates, personName, onProgress, subject) {
   const all = [...(days || [])].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   const want = new Set(dates);
   const todo = all.filter(d => want.has(d.date));
@@ -15086,7 +15329,7 @@ async function condenseDays(days, dates, personName, onProgress) {
       if (d.date >= chunk[0].date) return;
       (byDate.get(d.date).highlights || []).forEach(h => known.push(h));
     });
-    const text = 'Conversation with ' + (personName || 'her') + '.\n\n' + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '') + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n') + '\n\n' + DAY_CONDENSE_PROMPT;
+    const text = 'Conversation with ' + (personName || 'her') + '.\n\n' + (known.length ? 'Already remembered from earlier days:\n' + known.slice(-40).map(k => '- ' + k).join('\n') + '\n\n' : '') + chunk.map(d => 'DAY ' + d.date + ':\n' + dayNotesForCondense(d).join('\n')).join('\n\n') + '\n\n' + DAY_CONDENSE_PROMPT + pronounNote(subject);
     const res = await callVision([{
       type: 'text',
       text
@@ -15117,10 +15360,10 @@ async function condenseDays(days, dates, personName, onProgress) {
   }
   return all.map(d => byDate.get(d.date));
 }
-async function summariseDay(day, personName) {
+async function summariseDay(day, personName, subject) {
   const lines = (day.points || []).map(p => (p.from === 'me' ? 'Me: ' : 'She: ') + p.point).join('\n');
   if (!lines.trim()) return null;
-  const body = 'Conversation with ' + (personName || 'her') + ' on ' + (day.date || 'an unknown date') + ':\n' + lines + '\n\n' + DAY_SUMMARY_PROMPT;
+  const body = 'Conversation with ' + (personName || 'her') + ' on ' + (day.date || 'an unknown date') + ':\n' + lines + '\n\n' + DAY_SUMMARY_PROMPT + pronounNote(subject);
   const result = await callVision([{
     type: 'text',
     text: body
@@ -15376,35 +15619,119 @@ function mergePeopleLists(current, incoming) {
 // The app measured her closely and never asked what you actually want. Advice
 // without that is advice for a man with one setting.
 
+// What he wants: outcomes, from lightest to most committed. Pick any number —
+// more than one means "it depends on her". Nothing picked means undecided.
+// The last two only ever describe one particular person, and stand alone.
 const INTENTIONS = [{
-  key: 'undecided',
-  label: 'Seeing what\'s there',
-  blurb: 'Early days, no decision made.'
+  key: 'casual',
+  label: 'Something casual',
+  blurb: 'Chemistry and good times, nothing to build.'
 }, {
-  key: 'shortterm',
-  label: 'Short-term / fun',
-  blurb: 'Attraction is there, not looking to build anything.'
+  key: 'ongoing',
+  label: 'Ongoing, no labels',
+  blurb: 'Seeing someone regularly without a title on it.'
 }, {
-  key: 'ongoing_casual',
-  label: 'Ongoing but casual',
-  blurb: 'Happy seeing her regularly with no title on it.'
+  key: 'relationship',
+  label: 'A relationship',
+  blurb: 'Exclusive and committed, if she is right.'
 }, {
-  key: 'open_serious',
-  label: 'Open to serious',
-  blurb: 'Would let it become something if it earns that.'
-}, {
-  key: 'longterm',
-  label: 'Looking for a partner',
-  blurb: 'This is the outcome you actually want.'
+  key: 'partner',
+  label: 'A life partner',
+  blurb: 'Someone to build a future with — the end goal.'
 }, {
   key: 'friendship',
-  label: 'Friendship only',
-  blurb: 'You enjoy her, the romantic side is not on.'
+  label: 'Just friends',
+  blurb: 'You enjoy the time together; the romantic side is off.',
+  solo: true
 }, {
   key: 'winding_down',
   label: 'Winding it down',
-  blurb: 'On the way out, handling it decently.'
+  blurb: 'On the way out, handled decently.',
+  solo: true
 }];
+const OUTCOME_KEYS = ['casual', 'ongoing', 'relationship', 'partner'];
+
+// ---------- Who he is, who she is: pronouns ----------
+// Settings holds his sex and who he dates. Each person can carry her own
+// ('female' / 'male'); asked for when he dates both.
+function partnerSex(person) {
+  if (person && (person.sex === 'female' || person.sex === 'male')) return person.sex;
+  const s = Prefs.get().seeking;
+  return s === 'men' ? 'male' : s === 'women' ? 'female' : '';
+}
+
+// Pronouns for the person he is dating. her = object (ask her), her_ =
+// possessive (her profile). Without a person and dating both: "her or him".
+function PN(person) {
+  const sx = partnerSex(person);
+  const p = sx === 'male' ? {
+    she: 'he',
+    her: 'him',
+    her_: 'his',
+    hers: 'his',
+    herself: 'himself',
+    woman: 'man'
+  } : sx === 'female' ? {
+    she: 'she',
+    her: 'her',
+    her_: 'her',
+    hers: 'hers',
+    herself: 'herself',
+    woman: 'woman'
+  } : {
+    she: 'she or he',
+    her: 'her or him',
+    her_: 'her or his',
+    hers: 'hers or his',
+    herself: 'herself or himself',
+    woman: 'person'
+  };
+  const cap = w => w.charAt(0).toUpperCase() + w.slice(1);
+  return {
+    ...p,
+    She: cap(p.she),
+    Her: cap(p.her),
+    Her_: cap(p.her_)
+  };
+}
+
+// The prompts are written for a man dating a woman. When that is not the
+// case, the model is told who is who, and to write with the right pronouns.
+function pronounNote(person) {
+  const me = Prefs.get().userSex;
+  const sx = partnerSex(person);
+  if (me === 'man' && sx === 'female') return '';
+  const reader = me === 'woman' ? 'a woman' : 'a man';
+  const other = sx === 'male' ? 'a man' : sx === 'female' ? 'a woman' : 'a man or a woman (judge from what you see; if you cannot tell, say "they")';
+  const otherPn = sx === 'male' ? '"he", "him", "his"' : sx === 'female' ? '"she", "her"' : 'the right pronouns';
+  return '\n\nWHO IS WHO — this overrides the wording above. The instructions were written for a man dating a woman, ' + 'so they say "he/him/his" for the reader and "she/her" or "woman" for the person being dated. In fact the reader is ' + reader + ' and the person being dated is ' + other + '. Read every instruction with that swap. In everything you write, ' + 'use ' + otherPn + ' for the person being dated, and keep addressing the reader as "you". ' + (me === 'woman' ? 'Where coaching advice assumes the reader is a man, adapt it to a woman dating ' + (sx === 'female' ? 'a woman' : 'a man') + ' rather than applying it literally.' : '');
+}
+
+// The single choices from before 4.4, as the new outcomes. "Seeing what's there"
+// meant open to anything; "Open to serious" meant ongoing now, more if earned.
+const LEGACY_INTENTIONS = {
+  undecided: ['casual', 'ongoing', 'relationship', 'partner'],
+  shortterm: ['casual'],
+  ongoing_casual: ['ongoing'],
+  open_serious: ['ongoing', 'relationship'],
+  longterm: ['partner'],
+  friendship: ['friendship'],
+  winding_down: ['winding_down']
+};
+function normaliseIntentions(list, legacy) {
+  let keys = Array.isArray(list) ? list : legacy ? LEGACY_INTENTIONS[legacy] || [] : [];
+  keys = keys.filter(k => INTENTIONS.some(i => i.key === k));
+  const solo = keys.find(k => INTENTIONS.find(i => i.key === k).solo);
+  if (solo) return [solo];
+  return OUTCOME_KEYS.filter(k => keys.includes(k));
+}
+// "A relationship or a life partner"
+function intentionsLabel(keys) {
+  const labels = (keys || []).map(k => (INTENTIONS.find(i => i.key === k) || {}).label).filter(Boolean);
+  if (!labels.length) return '';
+  if (labels.length === 1) return labels[0];
+  return labels.slice(0, -1).join(', ') + ' or ' + labels[labels.length - 1].replace(/^A /, 'a ').replace(/^Something/, 'something').replace(/^Ongoing/, 'ongoing');
+}
 const TRAVEL_OPTIONS = ['Under 20 min', '20–45 min', '45–90 min', 'Over 90 min'];
 const SCHEDULE_OPTIONS = ['Easy — we can meet most weeks', 'Workable with notice', 'Difficult — rarely line up'];
 const LIFE_FIT_OPTIONS = ['Fits my life well', 'Some friction', 'Pulling against my life'];
@@ -15414,8 +15741,10 @@ function emptyMyRead() {
     // 0-100, your side, mirroring hers
     interestSource: '',
     // 'seeded' from the attraction ratings until he moves it himself ('manual')
+    intentions: null,
+    // her own list of outcomes (see INTENTIONS); null = follow the default in Settings
     intention: '',
-    // blank = follow the default in Settings
+    // the single choice from before 4.4, read only for older records
     intentionNote: '',
     // optional, what you want with her specifically
     attractionPhysical: 0,
@@ -15440,12 +15769,30 @@ function intentionLabel(key) {
 }
 function myReadIsEmpty(r) {
   if (!r) return true;
-  return r.interest === null && !r.intention && !r.intentionNote && !r.attraction && !r.enjoyment && !r.attractionPhysical && !r.attractionProfile && !r.travel && !r.schedules && !r.lifeFit && !r.dealbreakers && !r.notes && !(r.flags || []).length;
+  return r.interest === null && !r.intention && !(Array.isArray(r.intentions) && r.intentions.length) && !r.intentionNote && !r.attraction && !r.enjoyment && !r.attractionPhysical && !r.attractionProfile && !r.travel && !r.schedules && !r.lifeFit && !r.dealbreakers && !r.notes && !(r.flags || []).length;
 }
 
 // The objectives that make sense as a default for everyone. Friendship and
 // winding down only ever describe one particular person.
-const DEFAULT_OBJECTIVE_KEYS = ['undecided', 'shortterm', 'ongoing_casual', 'open_serious', 'longterm'];
+// Her own setting, if he made one: a list of keys, or null to follow the default.
+// Records from before 4.4 hold a single key in `intention`.
+function ownIntentions(myRead) {
+  const r = myRead || {};
+  const keys = normaliseIntentions(Array.isArray(r.intentions) ? r.intentions : null, Array.isArray(r.intentions) ? '' : r.intention);
+  return keys.length ? keys : null;
+}
+function objectiveFrom(keys, source, note, defaultNote) {
+  return {
+    keys,
+    source,
+    note: note || '',
+    defaultNote: defaultNote || '',
+    key: keys.join('+'),
+    label: intentionsLabel(keys),
+    blurb: keys.map(k => INTENTIONS.find(i => i.key === k).blurb).join(' / '),
+    dependsOnHer: keys.length > 1
+  };
+}
 
 // What he wants with her: his own setting for her if he made one, otherwise the
 // default from Settings.
@@ -15455,20 +15802,9 @@ function effectiveObjective(person) {
     ...(person && person.myRead || {})
   };
   const prefs = Prefs.get();
-  const own = INTENTIONS.find(i => i.key === r.intention);
-  if (own) return {
-    ...own,
-    note: r.intentionNote || '',
-    source: 'own',
-    defaultNote: prefs.objectiveNote || ''
-  };
-  const def = INTENTIONS.find(i => i.key === prefs.objective);
-  if (def) return {
-    ...def,
-    note: r.intentionNote || '',
-    source: 'default',
-    defaultNote: prefs.objectiveNote || ''
-  };
+  const own = ownIntentions(r);
+  if (own) return objectiveFrom(own, 'own', r.intentionNote, prefs.objectiveNote);
+  if (prefs.objectives.length) return objectiveFrom(prefs.objectives, 'default', r.intentionNote, prefs.objectiveNote);
   return null;
 }
 
@@ -15500,16 +15836,25 @@ function emptyFirstImpressions() {
   return {
     physical: 0,
     profile: 0,
-    intention: '',
-    intentionNote: ''
+    intentions: [],
+    intentionNote: '',
+    sex: ''
   };
 }
 function firstImpressionsMissing(fi) {
   const f = fi || {};
+  if (Prefs.get().seeking === 'both' && !f.sex) return 'Say whether this is a man or a woman before saving.';
   if (!f.physical && !f.profile) return 'Rate both kinds of attraction — physical and profile — before saving. The coaches\' first read is built on them.';
   if (!f.physical) return 'Rate physical attraction before saving.';
   if (!f.profile) return 'Rate profile attraction before saving.';
   return '';
+}
+
+// Chosen when he dates both; otherwise follows who he dates.
+function newPersonSex(fi) {
+  const f = fi || {};
+  if (f.sex === 'female' || f.sex === 'male') return f.sex;
+  return partnerSex(null) || 'female';
 }
 function myReadFromFirstImpressions(fi) {
   const f = {
@@ -15520,7 +15865,7 @@ function myReadFromFirstImpressions(fi) {
     ...emptyMyRead(),
     attractionPhysical: f.physical,
     attractionProfile: f.profile,
-    intention: f.intention || '',
+    intentions: (f.intentions || []).length ? normaliseIntentions(f.intentions) : null,
     intentionNote: (f.intentionNote || '').trim()
   });
 }
@@ -15533,7 +15878,7 @@ function coachInputsKey(person) {
     ...(person && person.myRead || {})
   };
   const obj = effectiveObjective(person);
-  const text = JSON.stringify([obj ? [obj.key, obj.source, obj.note, obj.defaultNote] : null, r.attractionPhysical, r.attractionProfile, r.attraction, r.enjoyment, r.interest, r.travel, r.schedules, r.lifeFit, r.dealbreakers, r.notes, r.flags || []]);
+  const text = JSON.stringify([obj ? [obj.key, obj.source, obj.note, obj.defaultNote] : null, partnerSex(person), Prefs.get().userSex, r.attractionPhysical, r.attractionProfile, r.attraction, r.enjoyment, r.interest, r.travel, r.schedules, r.lifeFit, r.dealbreakers, r.notes, r.flags || []]);
   let h = 5381;
   for (let i = 0; i < text.length; i++) h = (h * 33 ^ text.charCodeAt(i)) >>> 0;
   return h.toString(36);
@@ -15553,7 +15898,7 @@ function interestGap(person) {
 
 // What a date's status means right now, rather than what was typed when it was
 // created. An Upcoming date whose day has arrived should say so.
-function liveDateState(d) {
+function liveDateState(d, person) {
   if (!d) return {
     key: 'unknown',
     label: '—',
@@ -15561,7 +15906,7 @@ function liveDateState(d) {
   };
   if (d.status === 'Cancelled') {
     const by = {
-      'She did': ' by her',
+      'She did': ' by ' + PN(person).her,
       'I did': ' by me',
       'Both / circumstances': ' — circumstances'
     }[d.cancelledBy] || '';
@@ -18537,6 +18882,16 @@ function requireApiKey() {
 const REQUEST_TIMEOUT_MS = 120000;
 async function callVision(contentBlocks, maxTokens, attempt) {
   const apiKey = requireApiKey();
+  // Screenshot readers have no person yet: tell them who is who from Settings,
+  // unless the caller already did for a particular person.
+  if (!attempt) {
+    const note = pronounNote(null);
+    const said = contentBlocks.some(b => b.type === 'text' && /WHO IS WHO/.test(b.text || ''));
+    if (note && !said) contentBlocks = [...contentBlocks, {
+      type: 'text',
+      text: note.trim()
+    }];
+  }
   let response;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
@@ -19224,7 +19579,13 @@ function buildCoachContext(person, brief) {
   if (!myReadIsEmpty(mine) || objective) {
     lines.push('--- YOUR SIDE (you told the app this yourself) ---');
     if (objective) {
-      lines.push((objective.source === 'own' ? 'What you want with her (set for her specifically): ' : 'What you want from dating (your default for everyone — you have not set anything different for her): ') + objective.label + ' — ' + objective.blurb);
+      lines.push((objective.source === 'own' ? 'What you want with her (set for her specifically): ' : 'What you want from dating (your default for everyone — you have not set anything different for her): ') + objective.keys.map(k => {
+        const i = INTENTIONS.find(x => x.key === k);
+        return i.label + ' (' + i.blurb + ')';
+      }).join('; '));
+      if (objective.dependsOnHer) {
+        lines.push('He is open to more than one of these: which he goes for depends on the woman. Judge from her profile and ' + 'behaviour which of them she is likely to fit, say so plainly in the status, and shape the advice to that one. ' + 'If she looks set on something outside his list, say that too.');
+      }
       if (objective.defaultNote && objective.source === 'default') lines.push('In your own words, what you want from dating: ' + objective.defaultNote);
       if (objective.note) lines.push('In your own words, what you want with her: ' + objective.note);
     }
@@ -19281,7 +19642,7 @@ function buildCoachPrompt() {
 }
 async function generateCoachSummary(person, onProgress) {
   const COACH_PROMPT = buildCoachPrompt();
-  const full = buildCoachContext(person) + '\n\n' + COACH_PROMPT;
+  const full = buildCoachContext(person) + '\n\n' + COACH_PROMPT + pronounNote(person);
   const attempts = [{
     text: full,
     tokens: 4000,
@@ -19292,7 +19653,7 @@ async function generateCoachSummary(person, onProgress) {
     label: 'Reply came back cut short — trying again more concisely…'
   }, {
     // Last resort: less detail in, less asked for out. Better a short read than none.
-    text: buildCoachContext(person, true) + '\n\n' + COACH_PROMPT + '\n\nReturn "dateNotes" and "coachViews" as empty arrays and keep the whole reply under 150 words.',
+    text: buildCoachContext(person, true) + '\n\n' + COACH_PROMPT + pronounNote(person) + '\n\nReturn "dateNotes" and "coachViews" as empty arrays and keep the whole reply under 150 words.',
     tokens: 4000,
     label: 'Still too long — falling back to a short read…'
   }];
@@ -19458,7 +19819,7 @@ function StatusPanel({
     value: read.interestLevel
   }), /*#__PURE__*/React.createElement("p", {
     className: "text-[10px] uppercase tracking-wide text-stone-400 -mt-1"
-  }, "Her interest level ·", ' ', read.interestLevel >= 90 ? 'high, she makes it easy' : read.interestLevel >= 70 ? 'interested, you lead' : read.interestLevel >= 51 ? 'lukewarm' : read.interestLevel >= 31 ? 'low' : 'gone'))), needsKey ? /*#__PURE__*/React.createElement("button", {
+  }, PN(person).Her_, " interest level ·", ' ', read.interestLevel >= 90 ? 'high, ' + PN(person).she + ' makes it easy' : read.interestLevel >= 70 ? 'interested, you lead' : read.interestLevel >= 51 ? 'lukewarm' : read.interestLevel >= 31 ? 'low' : 'gone'))), needsKey ? /*#__PURE__*/React.createElement("button", {
     onClick: onOpenSettings,
     className: "text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
   }, "Add API key") : /*#__PURE__*/React.createElement("button", {
@@ -20065,12 +20426,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.3.0';
+const APP_VERSION = '4.4.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.4.0',
+  date: '2026-12-07',
+  changes: [['changed', 'What you want is now four outcomes, lightest to most committed: Something casual, Ongoing with no labels, A relationship, A life partner. Tick as many as fit — more than one means it depends on the person, and the coaches then say which one each person looks likely to fit'], ['removed', '"Seeing what\'s there" and "Open to serious": they described how sure you were, which ticking several now says. "Just friends" and "Winding it down" stay, for one person only, and stand alone'], ['changed', 'Your earlier choices carry over: Seeing what\'s there → all four; Short-term → Something casual; Ongoing but casual → Ongoing; Open to serious → Ongoing and A relationship; Looking for a partner → A life partner'], ['added', 'About you, in Settings: whether you are a man or a woman, and whether you date women, men or both. The app and everything the coaches write use the right pronouns. Dating both: each new person is asked for, and it can be changed under Edit'], ['changed', 'Everyone already recorded is kept as a woman']]
+}, {
   version: '4.3.0',
   date: '2026-12-07',
   changes: [['fixed', 'Someone added on one device could vanish at the next sync. Each upload replaced the whole synced copy with what that device held, so a copy left open elsewhere (a phone in the background, a laptop tab) wiped out anything added since it last looked'], ['changed', 'Uploading now reads what is in sync first and combines the two: nobody is lost, and for each person the most recently edited copy leads. Anyone new from another device appears here, with a note saying so'], ['changed', 'Deleting someone now syncs as a record of its own, so combining copies does not bring her back. Merging her back in from the sync history still works'], ['changed', 'Coming back to the app after a minute or more catches up with your other devices first'], ['fixed', 'Sync could show "Syncing" indefinitely if GitHub did not answer. It now gives up after 45 seconds with an error you can retry']]
@@ -20518,7 +20883,7 @@ async function askCoach(person, question, history) {
   }));
   const blocks = [{
     type: 'text',
-    text: context + readSummary + '\n\n' + buildCoachPrompt() + '\n\n' + COACH_CHAT_PROMPT
+    text: context + readSummary + '\n\n' + buildCoachPrompt() + '\n\n' + COACH_CHAT_PROMPT + pronounNote(person)
   }];
   const messages = [{
     role: 'user',
@@ -20574,7 +20939,7 @@ async function askCoach(person, question, history) {
   // Plain prose here, not JSON — so take the text as it comes.
   return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
 }
-const COACH_SUGGESTIONS = ['What should I say next?', 'Draft a message asking her out', 'Is she actually interested?', 'Am I overinvesting here?', 'Should I let this one go?'];
+const coachSuggestions = pn => ['What should I say next?', 'Draft a message asking ' + pn.her + ' out', 'Is ' + pn.she + ' actually interested?', 'Am I overinvesting here?', 'Should I let this one go?'];
 function CoachChat({
   person,
   messages,
@@ -20651,7 +21016,7 @@ function CoachChat({
     className: "bg-stone-900 text-white rounded-md px-3 py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-50"
   }, "Ask")), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-1.5 flex-wrap mt-2"
-  }, COACH_SUGGESTIONS.map(q => /*#__PURE__*/React.createElement("button", {
+  }, coachSuggestions(PN(person)).map(q => /*#__PURE__*/React.createElement("button", {
     key: q,
     onClick: () => send(q),
     disabled: busy,
@@ -21332,7 +21697,7 @@ function RelationshipTracker() {
     const dates = (selected.conversationDays || []).filter(dayNeedsCondense).map(d => d.date);
     if (!dates.length) return;
     try {
-      const days = await condenseDays(selected.conversationDays, dates, selected.name, setNotice);
+      const days = await condenseDays(selected.conversationDays, dates, selected.name, setNotice, selected);
       await persist(peopleRef.current.map(p => p.id === selected.id ? {
         ...p,
         conversationDays: days,
@@ -21356,7 +21721,7 @@ function RelationshipTracker() {
     for (const day of todo) {
       setNotice('Summarising ' + (done + 1) + ' of ' + todo.length + '…');
       try {
-        const res = await summariseDay(day, selected.name);
+        const res = await summariseDay(day, selected.name, selected);
         if (res && (res.summary || res.facts.length)) {
           days = days.map(d => d.date === day.date ? {
             ...d,
@@ -21519,7 +21884,8 @@ function RelationshipTracker() {
           ...withSource.origin,
           source: 'manual'
         },
-        myRead: myReadFromFirstImpressions(newFirstImp)
+        myRead: myReadFromFirstImpressions(newFirstImp),
+        sex: newPersonSex(newFirstImp)
       });
       await persist([entry, ...peopleRef.current]);
       setError('');
@@ -21741,7 +22107,7 @@ function RelationshipTracker() {
     let condensedNote = '';
     try {
       setChatProgress('Condensing the chat…');
-      days = await condenseDays(days, touched, target.name, setChatProgress);
+      days = await condenseDays(days, touched, target.name, setChatProgress, target);
     } catch (e) {
       if (e.code === 'NO_CREDIT' || e.code === 'NO_API_KEY' || e.code === 'BAD_API_KEY') condensedNote = ' ' + (friendlyExtractError(e) || '');
       days = days.map(d => touched.includes(d.date) ? condenseDayLocally(d) : d);
@@ -21866,7 +22232,8 @@ function RelationshipTracker() {
       stage: 'New match',
       phone: payload.phoneNumbers[0] || '',
       origin,
-      myRead: myReadFromFirstImpressions(extra && extra.firstImpressions)
+      myRead: myReadFromFirstImpressions(extra && extra.firstImpressions),
+      sex: newPersonSex(extra && extra.firstImpressions)
     });
     await persist([record, ...peopleRef.current]);
     // Read once the chat itself is saved, so the first read sees it.
@@ -22260,7 +22627,7 @@ function RelationshipTracker() {
     })), /*#__PURE__*/React.createElement("button", {
       onClick: () => askConfirm({
         title: 'Delete ' + selected.name + '?',
-        body: 'Everything held on her goes: profile, photos, the whole timeline, dates, your notes and your read.',
+        body: 'Everything held on ' + PN(selected).her + ' goes: profile, photos, the whole timeline, dates, your notes and your read.',
         detail: (() => {
           const bits = [];
           const dts = (selected.dates || []).length;
@@ -22269,9 +22636,9 @@ function RelationshipTracker() {
           if (dts) bits.push(dts + ' date' + (dts === 1 ? '' : 's'));
           if (days) bits.push(days + ' day' + (days === 1 ? '' : 's') + ' of messages');
           if (phs) bits.push(phs + ' photo' + (phs === 1 ? '' : 's'));
-          return bits.length ? 'This removes ' + bits.join(', ') + '. There is no undo, though a backup or the sync history can bring her back.' : 'There is no undo.';
+          return bits.length ? 'This removes ' + bits.join(', ') + '. There is no undo, though a backup or the sync history can bring ' + PN(selected).her + ' back.' : 'There is no undo.';
         })(),
-        confirmLabel: 'Delete her record',
+        confirmLabel: 'Delete ' + PN(selected).her_ + ' record',
         run: () => removePerson(selected.id)
       }),
       className: "p-1.5 text-stone-500 hover:text-red-700 rounded focus:outline-none focus:ring-2 focus:ring-stone-900"
@@ -22288,10 +22655,12 @@ function RelationshipTracker() {
       coachError: coachErrors[selected.id] || '',
       onAddDate: startAddDate
     }), pendingSuggestions.length > 0 && /*#__PURE__*/React.createElement(DateSuggestions, {
+      person: selected,
       suggestions: pendingSuggestions,
       onAccept: acceptDateSuggestion,
       onDismiss: dismissDateSuggestion
     }), /*#__PURE__*/React.createElement(ConversationSection, {
+      person: selected,
       summary: selected.chatSummary || '',
       chronology: buildChronology(selected),
       onAddFiles: addConversationFromFiles,
@@ -22341,7 +22710,7 @@ function RelationshipTracker() {
       onClear: () => askConfirm({
         title: 'Clear this conversation?',
         body: 'Everything you have asked the coaches about ' + selected.name + ' is removed.',
-        detail: 'Her record, dates and messages are untouched.',
+        detail: PN(selected).Her_ + ' record, dates and messages are untouched.',
         confirmLabel: 'Clear it',
         run: clearCoachChat
       })
@@ -22378,18 +22747,20 @@ function RelationshipTracker() {
       onCrop: ph => setCropping(ph),
       onDelete: id => askConfirm({
         title: 'Delete this photo?',
-        body: 'It is removed from her record on every device once this syncs.',
+        body: 'It is removed from ' + PN(selected).her_ + ' record on every device once this syncs.',
         confirmLabel: 'Delete photo',
         run: () => deletePhoto(id)
       }),
       onSetProfile: setProfilePhoto
     }))), contactNote && /*#__PURE__*/React.createElement(ContactNoteModal, {
+      person: selected,
       people: people,
       initial: contactNote,
       onCancel: () => setContactNote(null),
       onSave: saveContactNote
     }), showMyRead && /*#__PURE__*/React.createElement(MyReadModal, {
       myRead: selected.myRead,
+      person: selected,
       onCancel: () => setShowMyRead(false),
       onSave: async draft => {
         await persist(peopleRef.current.map(p => p.id === selected.id ? {
@@ -22426,6 +22797,7 @@ function RelationshipTracker() {
       onCancel: () => setChatImport(null),
       onConfirm: targetId => stageConversation(chatImport.payload, targetId)
     }), showDateForm && /*#__PURE__*/React.createElement(DateFormModal, {
+      person: selected,
       form: dateForm,
       setForm: setDateForm,
       isNew: dateEditId === 'new',
@@ -22686,9 +23058,14 @@ function RelationshipTracker() {
       className: "flex items-center gap-2 flex-wrap"
     }, p.coachRead.vibe && /*#__PURE__*/React.createElement("span", {
       className: "text-[10px] uppercase tracking-wide bg-stone-900 text-white rounded-full px-2 py-0.5"
-    }, p.coachRead.vibe), p.myRead && p.myRead.intention && p.myRead.intention !== Prefs.get().objective && /*#__PURE__*/React.createElement("span", {
-      className: "text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5"
-    }, intentionLabel(p.myRead.intention)), (p.coachRead.flags || []).length > 0 && (() => {
+    }, p.coachRead.vibe), (() => {
+      // Only when she has her own setting, different from the default.
+      const own = ownIntentions(p.myRead);
+      if (!own || own.join() === Prefs.get().objectives.join()) return null;
+      return /*#__PURE__*/React.createElement("span", {
+        className: "text-[10px] uppercase tracking-wide bg-stone-100 text-stone-600 rounded-full px-2 py-0.5"
+      }, intentionsLabel(own));
+    })(), (p.coachRead.flags || []).length > 0 && (() => {
       const reds = p.coachRead.flags.filter(f => f.signal === 'red').length;
       const greens = p.coachRead.flags.filter(f => f.signal === 'green').length;
       const ambers = p.coachRead.flags.length - reds - greens;
@@ -22880,12 +23257,14 @@ function OriginFields({
   dateMet,
   onDate,
   knownChannels,
-  detectedApp
+  detectedApp,
+  person
 }) {
   const o = {
     ...emptyOrigin(),
     ...(origin || {})
   };
+  const pn = PN(person);
   const usual = usualApp();
   const set = patch => onChange({
     ...o,
@@ -22963,7 +23342,7 @@ function OriginFields({
     className: "block text-xs font-medium text-stone-600 mb-1"
   }, isApp ? 'Who liked first?' : 'Who made the first move?'), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap gap-1.5"
-  }, [['her', 'She did'], ['me', 'I did'], ['mutual', 'Mutual']].map(([k, label]) => /*#__PURE__*/React.createElement(Chip, {
+  }, [['her', pn.She + ' did'], ['me', 'I did'], ['mutual', 'Mutual']].map(([k, label]) => /*#__PURE__*/React.createElement(Chip, {
     key: k,
     on: o.firstMove === k,
     onClick: () => set({
@@ -22974,7 +23353,7 @@ function OriginFields({
     onChange: e => set({
       opener: e.target.value
     }),
-    placeholder: "Her comment with the like (optional)",
+    placeholder: pn.Her_ + ' comment with the like (optional)',
     className: inputCls
   }));
 }
@@ -22982,6 +23361,72 @@ function OriginFields({
 // Asked whenever someone is added, so the coaches' first read has something of
 // his to go on. Both ratings are required; what he wants with her is optional
 // and falls back to the default in Settings.
+// Pick any outcomes that fit; more than one means "it depends on her". The
+// person-only choices (just friends, winding down) stand alone.
+function IntentionPicker({
+  value,
+  onChange,
+  allowSolo,
+  person
+}) {
+  const keys = value || [];
+  const pn = PN(person);
+  const toggle = k => {
+    const opt = INTENTIONS.find(i => i.key === k);
+    if (opt.solo) return onChange(keys.includes(k) ? [] : [k]);
+    const base = keys.filter(x => OUTCOME_KEYS.includes(x));
+    onChange(normaliseIntentions(base.includes(k) ? base.filter(x => x !== k) : [...base, k]));
+  };
+  const shown = INTENTIONS.filter(i => allowSolo || !i.solo);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "space-y-1.5",
+    "data-intention-picker": true
+  }, shown.map(i => {
+    const on = keys.includes(i.key);
+    return /*#__PURE__*/React.createElement("button", {
+      key: i.key,
+      type: "button",
+      onClick: () => toggle(i.key),
+      "data-intention-key": i.key,
+      "aria-pressed": on ? 'true' : 'false',
+      className: `w-full text-left border rounded-md px-3 py-2 flex items-start gap-2 ${on ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`
+    }, /*#__PURE__*/React.createElement("span", {
+      className: `mt-0.5 w-4 h-4 shrink-0 border rounded flex items-center justify-center ${on ? 'bg-stone-900 border-stone-900' : 'border-stone-400 bg-white'}`
+    }, on && /*#__PURE__*/React.createElement(Check, {
+      className: "w-3 h-3 text-white"
+    })), /*#__PURE__*/React.createElement("span", {
+      className: "min-w-0"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "block text-sm font-medium"
+    }, i.label), /*#__PURE__*/React.createElement("span", {
+      className: "block text-xs text-stone-500"
+    }, i.blurb.replace(/\bshe\b/g, pn.she))));
+  }), keys.length > 1 && /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] text-stone-500",
+    "data-depends": true
+  }, "More than one: it depends on ", pn.her, ". The coaches will say which ", pn.she, " looks likely to fit."));
+}
+function SexPicker({
+  value,
+  onChange,
+  required
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center gap-2",
+    "data-sex-picker": true
+  }, [['female', 'Woman'], ['male', 'Man']].map(([k, label]) => /*#__PURE__*/React.createElement(Chip, {
+    key: k,
+    on: value === k,
+    onClick: () => onChange(k)
+  }, label)), required && !value && /*#__PURE__*/React.createElement("span", {
+    className: "text-[11px] text-amber-700"
+  }, "Required"));
+}
+
+// Asked whenever someone is added, so the coaches' first read has something of
+// his to go on. Both ratings are required; what he wants with her is optional
+// and falls back to the default in Settings. When he dates both men and women,
+// the person's sex is asked for too.
 function FirstImpressionsFields({
   value,
   onChange,
@@ -22996,8 +23441,12 @@ function FirstImpressionsFields({
     ...patch
   });
   const prefs = Prefs.get();
-  const def = INTENTIONS.find(i => i.key === prefs.objective);
-  const [showOwn, setShowOwn] = useState(!!v.intention);
+  const askSex = prefs.seeking === 'both';
+  const pn = PN(askSex ? {
+    sex: v.sex
+  } : null);
+  const defLabel = intentionsLabel(prefs.objectives);
+  const [showOwn, setShowOwn] = useState(!!(v.intentions && v.intentions.length));
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
   const seeded = seedInterest(v.physical, v.profile);
   const row = (key, label, hint) => /*#__PURE__*/React.createElement("div", {
@@ -23022,31 +23471,42 @@ function FirstImpressionsFields({
     "data-first-impressions": true
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-xs font-semibold text-stone-600 uppercase tracking-wide"
-  }, "Your first impressions"), row('physical', 'Physical attraction', inPerson ? 'From meeting her' : 'From her photos'), row('profile', 'Profile attraction', inPerson ? 'How she came across' : 'Her bio, prompts and what she put across'), seeded !== null && /*#__PURE__*/React.createElement("p", {
+  }, "Your first impressions"), askSex && /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-sm text-stone-800"
+  }, "This is a ", /*#__PURE__*/React.createElement("span", {
+    className: "text-red-700"
+  }, "*")), /*#__PURE__*/React.createElement(SexPicker, {
+    value: v.sex,
+    onChange: sex => set({
+      sex
+    }),
+    required: true
+  })), row('physical', 'Physical attraction', inPerson ? 'From meeting ' + pn.her : 'From ' + pn.her_ + ' photos'), row('profile', 'Profile attraction', inPerson ? 'How ' + pn.she + ' came across' : pn.Her_ + ' bio, prompts and what ' + pn.she + ' put across'), seeded !== null && /*#__PURE__*/React.createElement("p", {
     className: "text-[11px] text-stone-500"
   }, "Your starting interest: ", seeded, "%. Adjust it any time under Where you stand."), /*#__PURE__*/React.createElement("div", {
     className: "pt-1 border-t border-stone-200"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-xs text-stone-600"
-  }, "What you want: ", /*#__PURE__*/React.createElement("strong", null, def ? def.label : 'not set'), def ? ' (your default)' : ' — set a default in Settings'), !showOwn ? /*#__PURE__*/React.createElement("button", {
+  }, "What you want: ", /*#__PURE__*/React.createElement("strong", null, defLabel || 'not set'), defLabel ? ' (your default)' : ' — set a default in Settings'), !showOwn ? /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => setShowOwn(true),
     className: "text-xs underline text-stone-600 mt-1"
-  }, "Something different with her?") : /*#__PURE__*/React.createElement("div", {
+  }, "Something different with ", pn.her, "?") : /*#__PURE__*/React.createElement("div", {
     className: "space-y-1.5 mt-1.5"
-  }, /*#__PURE__*/React.createElement("select", {
-    value: v.intention,
-    onChange: e => set({
-      intention: e.target.value
+  }, /*#__PURE__*/React.createElement(IntentionPicker, {
+    value: v.intentions,
+    onChange: intentions => set({
+      intentions
     }),
-    className: inputCls,
-    "aria-label": "What you want with her"
-  }, /*#__PURE__*/React.createElement("option", {
-    value: ""
-  }, def ? 'Same as my default' : 'No setting for her'), INTENTIONS.map(i => /*#__PURE__*/React.createElement("option", {
-    key: i.key,
-    value: i.key
-  }, i.label))), /*#__PURE__*/React.createElement("input", {
+    allowSolo: true,
+    person: askSex ? {
+      sex: v.sex
+    } : null
+  }), /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] text-stone-500"
+  }, (v.intentions || []).length ? '' : 'None ticked: your default applies.'), /*#__PURE__*/React.createElement("input", {
     value: v.intentionNote,
     onChange: e => set({
       intentionNote: e.target.value
@@ -23065,6 +23525,10 @@ function PersonFormModal({
   firstImp,
   setFirstImp
 }) {
+  const pn = PN(isNew ? firstImp ? {
+    sex: firstImp.sex
+  } : null : form);
+  const askSex = Prefs.get().seeking === 'both';
   return /*#__PURE__*/React.createElement(ModalShell, {
     title: isNew ? 'Add person' : 'Edit person',
     onCancel: onCancel,
@@ -23105,6 +23569,9 @@ function PersonFormModal({
     autoComplete: "off",
     className: "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
   })), /*#__PURE__*/React.createElement(OriginFields, {
+    person: isNew ? firstImp ? {
+      sex: firstImp.sex
+    } : null : form,
     origin: form.origin,
     onChange: o => setForm(f => ({
       ...f,
@@ -23136,9 +23603,17 @@ function PersonFormModal({
     inPerson: !!(form.origin && form.origin.how === 'in person')
   }), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500"
-  }, "She starts as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read as soon as she is saved.")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Field, {
+  }, pn.She, " starts as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read as soon as ", pn.she, " is saved.")) : /*#__PURE__*/React.createElement(React.Fragment, null, askSex && /*#__PURE__*/React.createElement(Field, {
+    label: "This is a"
+  }, /*#__PURE__*/React.createElement(SexPicker, {
+    value: form.sex,
+    onChange: sex => setForm(f => ({
+      ...f,
+      sex
+    }))
+  })), /*#__PURE__*/React.createElement(Field, {
     label: "Stage",
-    hint: "New match = matched, nothing said yet. Crossed paths = met in person, no way to follow up but bumping into her again. Moves to Dating automatically once a date is marked Completed. Friend-zoned = still in your life, romantically closed."
+    hint: "New match = matched, nothing said yet. Crossed paths = met in person, no way to follow up but bumping into " + pn.her + " again. Moves to Dating automatically once a date is marked Completed. Friend-zoned = still in your life, romantically closed."
   }, /*#__PURE__*/React.createElement("select", {
     value: form.stage,
     onChange: e => setForm(f => ({
@@ -23158,7 +23633,7 @@ function PersonFormModal({
     return start ? /*#__PURE__*/React.createElement("p", {
       className: "text-xs text-stone-500",
       "data-period": true
-    }, formatShortDate(start), " – ", end ? formatShortDate(end) : 'now', " · ", formatSpanDetailed(form), ".", ' ', "Worked out from the date above, her chats and dates", form.stage === 'Ended' ? ' and the end date' : '', " — it updates by itself.") : null;
+    }, formatShortDate(start), " – ", end ? formatShortDate(end) : 'now', " · ", formatSpanDetailed(form), ".", ' ', "Worked out from the date above, ", pn.her_, " chats and dates", form.stage === 'Ended' ? ' and the end date' : '', " — it updates by itself.") : null;
   })(), /*#__PURE__*/React.createElement(Field, {
     label: "What it was",
     hint: "Leave blank to have it judged from the record"
@@ -23244,8 +23719,10 @@ function DateFormModal({
   onCancel,
   onSave,
   onAddToCalendar,
-  people
+  people,
+  person
 }) {
+  const pn = PN(person);
   const avg = overallAvg(form);
   return /*#__PURE__*/React.createElement(ModalShell, {
     title: isNew ? 'Add date' : 'Edit date',
@@ -23261,7 +23738,7 @@ function DateFormModal({
       date: f.date || fields.proposedDate || f.date,
       time: f.time || toClockValue(fields.proposedTime) || f.time,
       status: f.status === 'Upcoming' && fields.status === 'cancelled' ? 'Cancelled' : f.status === 'Upcoming' && fields.status === 'proposed' && fields.proposedDate && fields.proposedDate < TODAY() ? 'Proposed' : f.status,
-      notes: [f.notes, fields.activity && !f.notes ? fields.activity : '', fields.summary || '', fields.dayText && !fields.proposedDate ? 'Day mentioned: ' + fields.dayText : '', fields.proposedBy ? 'Suggested by ' + (fields.proposedBy === 'me' ? 'me' : 'her') : ''].filter(Boolean).join('\n')
+      notes: [f.notes, fields.activity && !f.notes ? fields.activity : '', fields.summary || '', fields.dayText && !fields.proposedDate ? 'Day mentioned: ' + fields.dayText : '', fields.proposedBy ? 'Suggested by ' + (fields.proposedBy === 'me' ? 'me' : pn.her) : ''].filter(Boolean).join('\n')
     }))
   }), /*#__PURE__*/React.createElement(Field, {
     label: "Location *"
@@ -23404,7 +23881,7 @@ function DateFormModal({
     className: "w-3.5 h-3.5"
   }), " .ics file"))), form.status === 'Cancelled' && /*#__PURE__*/React.createElement(Field, {
     label: "Who cancelled?",
-    hint: "It matters — two cancellations from her side is an answer in itself"
+    hint: 'It matters — two cancellations from ' + pn.her_ + ' side is an answer in itself'
   }, /*#__PURE__*/React.createElement("select", {
     value: form.cancelledBy || '',
     onChange: e => setForm(f => ({
@@ -23417,7 +23894,7 @@ function DateFormModal({
   }, "Not recorded"), CANCELLED_BY.map(c => /*#__PURE__*/React.createElement("option", {
     key: c,
     value: c
-  }, c)))), form.status !== 'Proposed' && /*#__PURE__*/React.createElement(OutfitFields, {
+  }, cancelledByLabel(c, person))))), form.status !== 'Proposed' && /*#__PURE__*/React.createElement(OutfitFields, {
     outfit: form.outfit,
     people: people || [],
     onChange: v => setForm(f => ({
@@ -23436,7 +23913,7 @@ function DateFormModal({
     }))
   })), /*#__PURE__*/React.createElement(Field, {
     label: form.status === 'Upcoming' ? 'Notes' : 'How it went — your record',
-    hint: form.status === 'Upcoming' ? null : 'Nothing about the date itself is captured anywhere else. What she said, how she was, what you made of it.'
+    hint: form.status === 'Upcoming' ? null : 'Nothing about the date itself is captured anywhere else. What ' + pn.she + ' said, how ' + pn.she + ' was, what you made of it.'
   }, /*#__PURE__*/React.createElement("textarea", {
     value: form.notes,
     onChange: e => setForm(f => ({
@@ -23446,7 +23923,7 @@ function DateFormModal({
     onFocus: focusScroll,
     style: fieldScrollMargin,
     rows: form.status === 'Upcoming' ? 3 : 7,
-    placeholder: form.status === 'Upcoming' ? '' : 'What she talked about, how she was with you, anything that landed or jarred, what you want to remember.',
+    placeholder: form.status === 'Upcoming' ? '' : 'What ' + pn.she + ' talked about, how ' + pn.she + ' was with you, anything that landed or jarred, what you want to remember.',
     className: "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
   })));
 }
@@ -23456,6 +23933,7 @@ function DuplicateNameModal({
   onOverwrite,
   onCreateNew
 }) {
+  const pn = PN(info && info.match);
   const {
     match,
     record
@@ -23479,7 +23957,7 @@ function DuplicateNameModal({
   }, "You already have ", /*#__PURE__*/React.createElement("strong", null, match.name), " at the ", match.stage.toLowerCase(), dateCount ? `, with ${dateCount} date${dateCount === 1 ? '' : 's'} logged` : '', "."), /*#__PURE__*/React.createElement("button", {
     onClick: onOverwrite,
     className: "mt-3 w-full bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800"
-  }, "Update her profile"), /*#__PURE__*/React.createElement("p", {
+  }, "Update ", pn.her_, " profile"), /*#__PURE__*/React.createElement("p", {
     className: "text-[11px] text-stone-400 mt-1"
   }, "Refreshes the profile details and adds the new photos. Dates and conversation are untouched."), /*#__PURE__*/React.createElement("div", {
     className: "mt-4 pt-3 border-t border-stone-200"
@@ -23689,7 +24167,7 @@ function MyReadCard({
     className: "w-3.5 h-3.5"
   }), " ", empty ? 'Set it' : 'Edit')), empty ? /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-stone-500"
-  }, "The coach knows what she is doing but nothing about what you want. Two minutes here and the advice gets a lot sharper.") : /*#__PURE__*/React.createElement("div", {
+  }, "The coach knows what ", PN(person).she, " is doing but nothing about what you want. Two minutes here and the advice gets a lot sharper.") : /*#__PURE__*/React.createElement("div", {
     className: "space-y-2"
   }, objective && /*#__PURE__*/React.createElement("div", {
     className: "text-sm",
@@ -23700,7 +24178,7 @@ function MyReadCard({
     className: "font-medium text-stone-900"
   }, objective.label), /*#__PURE__*/React.createElement("span", {
     className: "text-xs text-stone-400"
-  }, objective.source === 'own' ? ' · set for her' : ' · your default'), objective.note && /*#__PURE__*/React.createElement("div", {
+  }, objective.source === 'own' ? ' · set for ' + PN(person).her : ' · your default'), objective.note && /*#__PURE__*/React.createElement("div", {
     className: "text-xs text-stone-600 mt-0.5"
   }, objective.note)), r.attractionPhysical > 0 || r.attractionProfile > 0 ? /*#__PURE__*/React.createElement("div", {
     className: "text-sm",
@@ -23723,7 +24201,7 @@ function MyReadCard({
     }
   })), gap !== null && /*#__PURE__*/React.createElement("p", {
     className: `text-xs mt-1 ${Math.abs(gap) <= 15 ? 'text-stone-500' : gap > 0 ? 'text-amber-700' : 'text-emerald-700'}`
-  }, Math.abs(gap) <= 15 ? 'Roughly level with her ' + hers + '%.' : gap > 0 ? 'You are ' + gap + ' points keener than she is. That is the gap to close by doing less, not more.' : 'She is ' + Math.abs(gap) + ' points keener than you. Worth deciding what you actually want here.')), /*#__PURE__*/React.createElement("div", {
+  }, Math.abs(gap) <= 15 ? 'Roughly level with ' + PN(person).her_ + ' ' + hers + '%.' : gap > 0 ? 'You are ' + gap + ' points keener than ' + PN(person).she + ' is. That is the gap to close by doing less, not more.' : PN(person).She + ' is ' + Math.abs(gap) + ' points keener than you. Worth deciding what you actually want here.')), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-x-3 gap-y-1 pt-1"
   }, r.attraction > 0 && !r.attractionPhysical && !r.attractionProfile && /*#__PURE__*/React.createElement("div", {
     className: "text-sm"
@@ -23733,7 +24211,7 @@ function MyReadCard({
     className: "text-sm"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-stone-500"
-  }, "Her company: "), r.enjoyment, "/5"), r.travel && /*#__PURE__*/React.createElement("div", {
+  }, PN(person).Her_, " company: "), r.enjoyment, "/5"), r.travel && /*#__PURE__*/React.createElement("div", {
     className: "text-sm"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-stone-500"
@@ -23763,12 +24241,16 @@ function MyReadCard({
 function MyReadModal({
   myRead,
   onCancel,
-  onSave
+  onSave,
+  person
 }) {
   const [d, setD] = useState(() => ({
     ...emptyMyRead(),
-    ...(myRead || {})
+    ...(myRead || {}),
+    intentions: ownIntentions(myRead),
+    intention: ''
   }));
+  const pn = PN(person);
   const set = (k, v) => setD(x => ({
     ...x,
     [k]: v
@@ -23783,7 +24265,8 @@ function MyReadModal({
     flags: flagsText.split('\n').map(t => t.trim()).filter(Boolean)
   }));
   const prefs = Prefs.get();
-  const def = INTENTIONS.find(i => i.key === prefs.objective);
+  const defLabel = intentionsLabel(prefs.objectives);
+  const followsDefault = !(d.intentions && d.intentions.length);
   const seededNow = d.interestSource !== 'manual' ? seedInterest(d.attractionPhysical, d.attractionProfile) : null;
   const shownInterest = seededNow !== null ? seededNow : d.interest;
   const inputCls = "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900";
@@ -23791,31 +24274,27 @@ function MyReadModal({
     title: "Where you stand",
     onCancel: onCancel,
     onSave: commit
-  }, /*#__PURE__*/React.createElement(Field, {
-    label: "What do you want here?",
-    hint: "Be honest — the advice changes completely"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "space-y-1.5"
-  }, /*#__PURE__*/React.createElement("button", {
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    className: "text-sm font-medium text-stone-700 mb-0.5"
+  }, "What do you want here?"), /*#__PURE__*/React.createElement("div", {
+    className: "text-xs text-stone-500 mb-1.5"
+  }, "Be honest — the advice changes completely. Tick any that fit."), /*#__PURE__*/React.createElement("button", {
     type: "button",
-    onClick: () => set('intention', ''),
+    onClick: () => set('intentions', null),
     "data-use-default": true,
-    className: `w-full text-left border rounded-md px-3 py-2 ${!d.intention ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`
+    "aria-pressed": followsDefault ? 'true' : 'false',
+    className: `w-full text-left border rounded-md px-3 py-2 mb-1.5 ${followsDefault ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-sm font-medium"
-  }, def ? 'My default — ' + def.label : 'My default (not set yet)'), /*#__PURE__*/React.createElement("div", {
+  }, defLabel ? 'My default — ' + defLabel : 'My default (not set yet)'), /*#__PURE__*/React.createElement("div", {
     className: "text-xs text-stone-500"
-  }, def ? 'What you set in Settings for everyone.' : 'Set what you want from dating in Settings, and it applies to everyone.')), INTENTIONS.map(i => /*#__PURE__*/React.createElement("button", {
-    key: i.key,
-    type: "button",
-    onClick: () => set('intention', i.key),
-    className: `w-full text-left border rounded-md px-3 py-2 ${d.intention === i.key ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "text-sm font-medium"
-  }, i.label), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs text-stone-500"
-  }, i.blurb))))), /*#__PURE__*/React.createElement(Field, {
-    label: "In your own words, with her (optional)"
+  }, defLabel ? 'What you set in Settings for everyone.' : 'Set what you want from dating in Settings, and it applies to everyone.')), /*#__PURE__*/React.createElement(IntentionPicker, {
+    value: d.intentions || [],
+    onChange: keys => set('intentions', keys.length ? keys : null),
+    allowSolo: true,
+    person: person
+  })), /*#__PURE__*/React.createElement(Field, {
+    label: 'In your own words, with ' + pn.her + ' (optional)'
   }, /*#__PURE__*/React.createElement("input", {
     value: d.intentionNote,
     onChange: e => set('intentionNote', e.target.value),
@@ -23833,7 +24312,7 @@ function MyReadModal({
     value: d.attractionProfile,
     onChange: v => set('attractionProfile', v)
   }), /*#__PURE__*/React.createElement(Stars, {
-    label: "How much you enjoy her company",
+    label: 'How much you enjoy ' + pn.her_ + ' company',
     value: d.enjoyment,
     onChange: v => set('enjoyment', v)
   })), /*#__PURE__*/React.createElement(Field, {
@@ -23854,7 +24333,7 @@ function MyReadModal({
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-center text-sm font-semibold text-stone-800"
   }, shownInterest === null ? 'Not set — drag to set' : shownInterest + '%')), /*#__PURE__*/React.createElement(Field, {
-    label: "Travel to see her"
+    label: 'Travel to see ' + pn.her
   }, /*#__PURE__*/React.createElement("select", {
     value: d.travel,
     onChange: e => set('travel', e.target.value),
@@ -23905,7 +24384,7 @@ function MyReadModal({
     onFocus: focusScroll,
     style: fieldScrollMargin,
     onChange: e => setFlagsText(e.target.value),
-    placeholder: 'Still talks about her ex\nCancelled twice',
+    placeholder: 'Still talks about ' + pn.her_ + ' ex\nCancelled twice',
     className: inputCls
   })), /*#__PURE__*/React.createElement(Field, {
     label: "Anything else"
@@ -24476,7 +24955,8 @@ function ProfileEditModal({
 function DateSuggestions({
   suggestions,
   onAccept,
-  onDismiss
+  onDismiss,
+  person
 }) {
   const [drafts, setDrafts] = useState({});
   const get = sug => ({
@@ -24512,7 +24992,7 @@ function DateSuggestions({
       className: "bg-emerald-50 text-emerald-800 rounded-full px-2 py-0.5"
     }, d.status), d.proposedBy && /*#__PURE__*/React.createElement("span", {
       className: "text-stone-400"
-    }, "suggested by ", d.proposedBy === 'me' ? 'me' : 'her'), d.dayText && /*#__PURE__*/React.createElement("span", {
+    }, "suggested by ", d.proposedBy === 'me' ? 'me' : PN(person).her), d.dayText && /*#__PURE__*/React.createElement("span", {
       className: "text-stone-400"
     }, "\"", d.dayText, "\"")), /*#__PURE__*/React.createElement("div", {
       className: "grid grid-cols-2 gap-2"
@@ -24907,6 +25387,7 @@ function readPercent(progress) {
 // How many timeline entries the person page shows before "Show earlier".
 const TIMELINE_RECENT = 5;
 function ConversationSection({
+  person,
   chronology,
   summary,
   progress,
@@ -25068,6 +25549,7 @@ function ConversationSection({
   })), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-400 mt-3"
   }, "Each chat day is one line and what is worth remembering. The full notes and messages are under Full chat."), fullChat && /*#__PURE__*/React.createElement(FullChatScreen, {
+    person: person,
     name: personName,
     summary: summary,
     days: chatDays,
@@ -25127,6 +25609,7 @@ function ChatDayCard({
 // Everything the chat import kept, day by day, newest first: the full notes,
 // the message-by-message lines, and the tools to fix a day.
 function FullChatScreen({
+  person,
   name,
   summary,
   days,
@@ -25153,7 +25636,7 @@ function FullChatScreen({
     className: "sticky top-0 bg-white border-b border-stone-200 px-4 py-3 flex items-center justify-between z-10"
   }, /*#__PURE__*/React.createElement("h3", {
     className: "font-serif text-lg"
-  }, "Chat with ", name || 'her'), /*#__PURE__*/React.createElement("button", {
+  }, "Chat with ", name || PN(person).her), /*#__PURE__*/React.createElement("button", {
     onClick: onClose,
     className: "text-sm font-medium text-stone-700 border border-stone-300 rounded-md px-3 py-1 hover:bg-stone-100"
   }, "Done")), /*#__PURE__*/React.createElement("div", {
@@ -25162,7 +25645,7 @@ function FullChatScreen({
     className: "text-sm text-stone-600 bg-stone-50 border border-stone-200 rounded-md p-2"
   }, summary), list.map(day => {
     const key = day.date || 'undated';
-    const groups = [['She told you', day.sheShared || []], ['You told her', day.iShared || []], ['Agreed', day.agreed || []], ['Notes', (day.facts || []).filter(f => !(day.sheShared || []).includes(f) && !(day.iShared || []).includes(f) && !(day.agreed || []).includes(f))]].filter(g => g[1].length);
+    const groups = [[PN(person).She + ' told you', day.sheShared || []], ['You told ' + PN(person).her, day.iShared || []], ['Agreed', day.agreed || []], ['Notes', (day.facts || []).filter(f => !(day.sheShared || []).includes(f) && !(day.iShared || []).includes(f) && !(day.agreed || []).includes(f))]].filter(g => g[1].length);
     return /*#__PURE__*/React.createElement("div", {
       key: key,
       "data-full-day": key,
@@ -25249,7 +25732,7 @@ function FullChatScreen({
       className: "flex items-start gap-2 text-sm"
     }, /*#__PURE__*/React.createElement("span", {
       className: `text-[10px] font-semibold uppercase tracking-wide shrink-0 w-7 pt-0.5 ${p.from === 'me' ? 'text-stone-400' : 'text-emerald-700'}`
-    }, p.from === 'me' ? 'Me' : 'She'), /*#__PURE__*/React.createElement("span", {
+    }, p.from === 'me' ? 'Me' : PN(person).She), /*#__PURE__*/React.createElement("span", {
       className: "text-stone-700 flex-1 min-w-0"
     }, p.point), p.timeLabel && /*#__PURE__*/React.createElement("span", {
       className: "text-[10px] text-stone-300 pt-1 shrink-0"
@@ -25302,8 +25785,10 @@ function ContactNoteModal({
   initial,
   onCancel,
   onSave,
-  people
+  people,
+  person
 }) {
+  const pn = PN(person);
   const [type, setType] = useState(initial && initial.type || 'Phone call');
   const [date, setDate] = useState(initial && initial.date || TODAY());
   const [text, setText] = useState(initial && initial.text || '');
@@ -25335,7 +25820,7 @@ function ContactNoteModal({
   }, CONTACT_TYPES.map(t => /*#__PURE__*/React.createElement("option", {
     key: t,
     value: t
-  }, t)))), /*#__PURE__*/React.createElement(Field, {
+  }, contactTypeLabel(t, person))))), /*#__PURE__*/React.createElement(Field, {
     label: "When"
   }, /*#__PURE__*/React.createElement("input", {
     type: "date",
@@ -25355,14 +25840,14 @@ function ContactNoteModal({
     onChange: setIntimacy
   }))), /*#__PURE__*/React.createElement(Field, {
     label: "What happened — your record",
-    hint: "Nothing else captures this. What was said, how she was, anything arranged."
+    hint: 'Nothing else captures this. What was said, how ' + pn.she + ' was, anything arranged.'
   }, /*#__PURE__*/React.createElement("textarea", {
     value: text,
     onChange: e => setText(e.target.value),
     rows: 7,
     onFocus: focusScroll,
     style: fieldScrollMargin,
-    placeholder: "Rang her after work — 40 minutes, easy going. She brought up the trip to Donegal herself and asked when I was free.",
+    placeholder: 'Rang ' + pn.her + ' after work — 40 minutes, easy going. ' + pn.She + ' brought up the trip to Donegal ' + pn.herself + ' and asked when I was free.',
     className: inputCls
   })));
 }
@@ -25749,15 +26234,15 @@ function ProfileImportModal({
         });
         if (byPhoto) {
           setTarget(byPhoto.person.id);
-          setMatchNote('Same photo' + (byPhoto.count === 1 ? '' : 's') + ' as ' + byPhoto.person.name + ', who you already have — reviewing this as an update to her. Pick "New person" if that is wrong.');
+          setMatchNote('Same photo' + (byPhoto.count === 1 ? '' : 's') + ' as ' + byPhoto.person.name + ', who you already have — reviewing this as an update to ' + PN(byPhoto.person).her + '. Pick "New person" if that is wrong.');
         } else if (byName) {
           const comparable = (byName.person.photos || []).length > 0 && extractedPhotos.some(ph => !ph.noFace);
           if (comparable) {
             setTarget('new');
-            setMatchNote('You already have a ' + byName.person.name + ', but none of her photos match these, so this is treated as someone new. Pick "Existing person" if it is her.');
+            setMatchNote('You already have a ' + byName.person.name + ', but none of ' + PN(byName.person).her_ + ' photos match these, so this is treated as someone new. Pick "Existing person" if it is ' + PN(byName.person).her + '.');
           } else {
             setTarget(byName.person.id);
-            setMatchNote('Looks like ' + byName.person.name + ', who you already have — reviewing this as an update to her. Pick "New person" if that is wrong.');
+            setMatchNote('Looks like ' + byName.person.name + ', who you already have — reviewing this as an update to ' + PN(byName.person).her + '. Pick "New person" if that is wrong.');
           }
         } else {
           setTarget('new');
@@ -25873,6 +26358,7 @@ function ProfileImportModal({
           source: openedWith.source || 'profile'
         },
         myRead: myReadFromFirstImpressions(firstImp),
+        sex: newPersonSex(firstImp),
         profile,
         photos: trimmed,
         profilePhotoId: chosenId
@@ -26105,6 +26591,9 @@ function ProfileImportModal({
     }), facts.length > 0 && /*#__PURE__*/React.createElement("p", {
       className: "text-xs text-stone-500 mt-1"
     }, facts.join(' · '))), /*#__PURE__*/React.createElement(OriginFields, {
+      person: {
+        sex: firstImp.sex
+      },
       origin: origin,
       onChange: setOrigin,
       dateMet: form.dateMet,
@@ -26123,7 +26612,11 @@ function ProfileImportModal({
       "data-first-imp-error": true
     }, errMsg), /*#__PURE__*/React.createElement("p", {
       className: "text-xs text-stone-500"
-    }, "She's added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read as soon as she is saved.")), photos.length > 0 && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+    }, PN({
+      sex: firstImp.sex
+    }).She, " is added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read as soon as ", PN({
+      sex: firstImp.sex
+    }).she, " is saved.")), photos.length > 0 && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
       className: "block text-xs font-medium text-stone-600 mb-1"
     }, "Photos (", kept.length, ") — star sets the profile photo; crop or remove any that aren't right"), kept.length > 0 ? /*#__PURE__*/React.createElement("div", {
       className: "grid grid-cols-3 gap-2"
@@ -26221,7 +26714,7 @@ function ProfileImportModal({
     className: "flex-1 flex items-center justify-center gap-1.5 bg-stone-900 text-white rounded-md py-2 text-sm font-medium hover:bg-stone-800 disabled:opacity-60"
   }, /*#__PURE__*/React.createElement(Check, {
     className: "w-4 h-4"
-  }), " ", reviewBusy ? 'Checking against her saved record…' : queue.length > 1 && qIndex < queue.length - 1 ? 'Save & next' : target !== 'new' ? 'Add to ' + ((existingPeople.find(p => p.id === target) || {}).name || 'person') : 'Add as new match'))));
+  }), " ", reviewBusy ? 'Checking against the saved record…' : queue.length > 1 && qIndex < queue.length - 1 ? 'Save & next' : target !== 'new' ? 'Add to ' + ((existingPeople.find(p => p.id === target) || {}).name || 'person') : 'Add as new match'))));
 }
 
 // ---------- Bulk chat import (from the home screen) ----------
@@ -26319,7 +26812,9 @@ function ChatImportModal({
     let label = '';
     if (mode === 'new') {
       if (!newName.trim()) {
-        setErrMsg('Give her a name first.');
+        setErrMsg('Give ' + PN({
+          sex: newFirstImp.sex
+        }).her + ' a name first.');
         return;
       }
       const missing = firstImpressionsMissing(newFirstImp);
@@ -26474,6 +26969,9 @@ function ChatImportModal({
     style: fieldScrollMargin,
     className: selectCls
   })), /*#__PURE__*/React.createElement(OriginFields, {
+    person: {
+      sex: newFirstImp.sex
+    },
     origin: newOrigin,
     onChange: setNewOrigin,
     dateMet: newDateMet,
@@ -26486,7 +26984,9 @@ function ChatImportModal({
     inPerson: newOrigin.how === 'in person'
   }), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500"
-  }, "She's added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read once this chat is saved.")), payload.needsDate && (() => {
+  }, PN({
+    sex: newFirstImp.sex
+  }).She, " is added as a ", /*#__PURE__*/React.createElement("strong", null, "New match"), ", and the coaches give their first read once this chat is saved.")), payload.needsDate && (() => {
     const labels = payload.relativeLabels || [];
     const anchor = anchorLabel(labels);
     const capture = captureFromLabel(anchor.label, dateValue);
@@ -26533,12 +27033,17 @@ function ObjectivePanel({
   const [p, setP] = useState(() => Prefs.get());
   const [note, setNote] = useState(() => Prefs.get().objectiveNote);
   const [savedNote, setSavedNote] = useState(false);
-  function choose(key) {
+  function choose(keys) {
     setP(Prefs.set({
-      objective: key
+      objectives: keys
     }));
     if (onChanged) onChanged();
   }
+  function setAbout(patch) {
+    setP(Prefs.set(patch));
+    if (onChanged) onChanged();
+  }
+  const pn = PN(null);
   function saveNote() {
     if (note.trim() === (p.objectiveNote || '')) return;
     setP(Prefs.set({
@@ -26553,21 +27058,45 @@ function ObjectivePanel({
     "data-objective-panel": true
   }, /*#__PURE__*/React.createElement("h4", {
     className: "text-sm font-semibold text-stone-700 mb-1"
+  }, "About you"), /*#__PURE__*/React.createElement("div", {
+    className: "space-y-2 mb-4",
+    "data-about-you": true
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-sm text-stone-700"
+  }, "You are a"), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-1.5",
+    "data-user-sex": true
+  }, [['man', 'Man'], ['woman', 'Woman']].map(([k, label]) => /*#__PURE__*/React.createElement(Chip, {
+    key: k,
+    on: p.userSex === k,
+    onClick: () => setAbout({
+      userSex: k
+    })
+  }, label)))), /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-sm text-stone-700"
+  }, "You date"), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-1.5",
+    "data-seeking": true
+  }, [['women', 'Women'], ['men', 'Men'], ['both', 'Both']].map(([k, label]) => /*#__PURE__*/React.createElement(Chip, {
+    key: k,
+    on: p.seeking === k,
+    onClick: () => setAbout({
+      seeking: k
+    })
+  }, label)))), /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] text-stone-500"
+  }, "Sets the pronouns in the app and in everything the coaches write.", p.seeking === 'both' ? ' You will be asked for each new person, and can set it on anyone under Edit.' : '')), /*#__PURE__*/React.createElement("h4", {
+    className: "text-sm font-semibold text-stone-700 mb-1"
   }, "What you want from dating"), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500 mb-2"
-  }, "Applies to everyone you add, and the coaches judge every read against it. Change it for one person under Where you stand on her page. Synced to your other devices."), /*#__PURE__*/React.createElement("div", {
-    className: "space-y-1.5"
-  }, INTENTIONS.filter(i => DEFAULT_OBJECTIVE_KEYS.includes(i.key)).map(i => /*#__PURE__*/React.createElement("button", {
-    key: i.key,
-    type: "button",
-    onClick: () => choose(i.key),
-    "data-objective-key": i.key,
-    className: `w-full text-left border rounded-md px-3 py-2 ${p.objective === i.key ? 'border-stone-900 bg-stone-50' : 'border-stone-300 hover:bg-stone-50'}`
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "text-sm font-medium"
-  }, i.label), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs text-stone-500"
-  }, i.blurb)))), /*#__PURE__*/React.createElement("label", {
+  }, "Tick everything you would be glad of. More than one means it depends on the person — the coaches then say which one each person looks likely to fit. Applies to everyone you add; change it for one person under Where you stand on ", pn.her_, " page. Synced to your other devices."), /*#__PURE__*/React.createElement(IntentionPicker, {
+    value: p.objectives,
+    onChange: choose
+  }), /*#__PURE__*/React.createElement("label", {
     className: "block mt-2"
   }, /*#__PURE__*/React.createElement("span", {
     className: "block text-xs font-medium text-stone-600 mb-1"
@@ -26586,13 +27115,13 @@ function ObjectivePanel({
     type: "button",
     onClick: saveNote,
     className: "text-xs font-medium border border-stone-300 rounded-md px-2.5 py-1 hover:bg-stone-100"
-  }, "Save words")), !p.objective && /*#__PURE__*/React.createElement("p", {
+  }, "Save words")), !p.objectives.length && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-amber-700 mt-1"
   }, "Not set yet. Until it is, the coaches don't know what good looks like for you."), /*#__PURE__*/React.createElement("h4", {
     className: "text-sm font-semibold text-stone-700 mt-4 mb-1"
   }, "Your usual app"), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-stone-500 mb-2"
-  }, "Filled in for anyone you add, unless her screenshot clearly shows another app. You can still change it each time."), /*#__PURE__*/React.createElement("div", {
+  }, "Filled in for anyone you add, unless ", pn.her_, " screenshot clearly shows another app. You can still change it each time."), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap gap-1.5",
     "data-usual-app": true
   }, [...DATING_APPS, 'None'].map(a => {
