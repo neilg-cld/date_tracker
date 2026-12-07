@@ -47,6 +47,7 @@ seeded structured textures — never flat fills or per-pixel noise).
 | `tests/timeline.test.js` | Relationship timeline: bars by start date and stage, periods and filters, month lines, zoom, landscape PDF pages |
 | `tests/sync-merge.test.js` | Two devices on one store: uploads combine rather than overwrite (the Rachael case, which fails on 4.2.1), newest edit leads, deletions sync, restore beats a deletion, catch-up on return, timeouts |
 | `tests/intentions.test.js` | What you want as several outcomes (old choices carried over), his sex and who he dates in Settings, sex per person when dating both, pronouns in the app and the AI prompts |
+| `tests/statuses.test.js` | Co-habiting/engaged/married/separated/divorced/annulled, dated stage changes and history editing, timeline colours, inferred stage changes, met-in-person markers, label formats, sticky header |
 
 Every important assertion has been checked by breaking the code it guards and
 confirming the test fails.
