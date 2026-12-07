@@ -845,6 +845,34 @@ const Sync = {
   },
 };
 
+// ---------- Deletions, synced ----------
+// Sync combines copies rather than overwriting, so a deletion has to travel as
+// a record of its own, or the next combine would bring her back. A copy edited
+// after the deletion (a restore) outranks it.
+const Deleted = {
+  KEY: 'rt:deleted',
+  get() {
+    try { const m = JSON.parse(Local.get(this.KEY) || '{}'); return m && typeof m === 'object' ? m : {}; }
+    catch (e) { return {}; }
+  },
+  save(m) {
+    const keep = Object.entries(m).sort((x, y) => String(y[1]).localeCompare(String(x[1]))).slice(0, 500);
+    Local.set(this.KEY, JSON.stringify(Object.fromEntries(keep)));
+  },
+  add(id) { if (!id) return; const m = this.get(); m[id] = new Date().toISOString(); this.save(m); },
+  absorb(remote) {
+    if (!remote || typeof remote !== 'object') return;
+    const m = this.get();
+    Object.entries(remote).forEach(([id, at]) => { if (typeof at === 'string' && (!m[id] || at > m[id])) m[id] = at; });
+    this.save(m);
+  },
+  // Everyone not deleted, or edited again since.
+  apply(people) {
+    const m = this.get();
+    return (people || []).filter(p => !p || !p.id || !m[p.id] || (p.editedAt || '') > m[p.id]);
+  },
+};
+
 // ---------- What you want from dating (synced, applies to everyone) ----------
 // One default for every entry, set once in Settings. A person can override it.
 // It travels with the synced data (encrypted with everything else), and each
@@ -885,10 +913,24 @@ const Prefs = {
   },
 };
 
+// GitHub not answering must end in an error he can see and retry, never a
+// "Syncing…" that sits there.
+const SYNC_TIMEOUT_MS = 45000;
+async function fetchWithTimeout(url, options, ms) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms || SYNC_TIMEOUT_MS) : null;
+  try {
+    return await fetch(url, ctrl ? { ...(options || {}), signal: ctrl.signal } : options);
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('GitHub did not answer in time. Check your connection and tap Sync again.');
+    throw e;
+  } finally { if (timer) clearTimeout(timer); }
+}
+
 async function ghFetch(path, options) {
   const token = Sync.token();
   if (!token) throw new Error('No sync token set');
-  const res = await fetch('https://api.github.com' + path, {
+  const res = await fetchWithTimeout('https://api.github.com' + path, {
     ...options,
     headers: {
       'Authorization': 'Bearer ' + token,
@@ -914,7 +956,7 @@ async function readGistFile(gist) {
   if (!file) return null;
   let content = file.content;
   if (file.truncated && file.raw_url) {
-    const raw = await fetch(file.raw_url);
+    const raw = await fetchWithTimeout(file.raw_url);
     if (!raw.ok) throw new Error('Could not download the full sync file.');
     content = await raw.text();
   }
@@ -946,6 +988,7 @@ async function parseSyncContent(content) {
     device: payload.device || '',
     people: Array.isArray(payload.people) ? payload.people.map(backfillPerson) : [],
     prefs: payload.prefs && typeof payload.prefs === 'object' ? payload.prefs : null,
+    deleted: payload.deleted && typeof payload.deleted === 'object' ? payload.deleted : null,
     encrypted: isEncryptedEnvelope(parsed),
   };
 }
@@ -1012,6 +1055,8 @@ async function ghPull(hops) {
     const remote = await parseSyncContent(content);
     if (remote.encrypted && !Sync.encrypted()) Sync.setEncrypted(true);
     remote.prefsAdopted = Prefs.adopt(remote.prefs);
+    Deleted.absorb(remote.deleted);
+    remote.people = Deleted.apply(remote.people);
     return remote;
   } catch (e) {
     if (e.code === 'MOVED' && e.movedTo && n < 2) { switchSyncGist(e.movedTo, true); return ghPull(n + 1); }
@@ -1047,11 +1092,26 @@ async function ghRevision(version) {
   }
 }
 
-async function ghPush(people) {
+// Uploading never overwrites blind. It reads what is in sync now, combines it
+// with this device's copy (each person's most recently edited copy leads;
+// nothing is dropped except deletions), and uploads the result. A copy left
+// open on another device can no longer wipe out what was added elsewhere.
+// replace: an overwrite he asked for (a rollback, or "keep this device").
+async function ghPush(localPeople, opts) {
   const id = Sync.gistId();
   if (!id) throw new Error('Not connected');
+  const replace = !!(opts && opts.replace);
+  let people = Deleted.apply(localPeople || []);
+  let combined = false;
+  if (!replace) {
+    const remote = await ghPull();
+    if (remote && remote.people && remote.people.length) {
+      people = Deleted.apply(mergePeopleLists(people, remote.people).people);
+      combined = JSON.stringify(people) !== JSON.stringify(localPeople || []);
+    }
+  }
   const updatedAt = new Date().toISOString();
-  const payload = { updatedAt, device: deviceLabel(), people, prefs: Prefs.get() };
+  const payload = { updatedAt, device: deviceLabel(), people, prefs: Prefs.get(), deleted: Deleted.get() };
   let file, content;
   if (Sync.encrypted()) {
     const k = await SyncKeyStore.get();
@@ -1080,12 +1140,12 @@ async function ghPush(people) {
     file = GIST_FILE;
     content = JSON.stringify(payload);
   }
-  await ghFetch('/gists/' + id, {
+  await ghFetch('/gists/' + Sync.gistId(), {
     method: 'PATCH',
     body: JSON.stringify({ files: { [file]: { content } } }),
   });
   Sync.markPulled(updatedAt);
-  return updatedAt;
+  return { updatedAt, people, combined };
 }
 
 // ---------- Switching sync over to encrypted ----------
@@ -1357,8 +1417,16 @@ function stampRecordChanges(prev, next) {
   const now = new Date().toISOString();
   return (next || []).map(p => {
     const old = before.get(p.id);
-    if (!old || old === p) return p;
-    return recordSignature(old) !== recordSignature(p) ? { ...p, recordChangedAt: now } : p;
+    // editedAt: when this copy of her was last changed on any device. Sync uses
+    // it to decide which copy leads, and to tell a deletion from a later edit.
+    if (!old) return p.editedAt ? p : { ...p, editedAt: now };
+    if (old === p) return p;
+    const { editedAt: e1, recordChangedAt: r1, ...a } = old;
+    const { editedAt: e2, recordChangedAt: r2, ...b } = p;
+    if (JSON.stringify(a) === JSON.stringify(b)) return p;
+    const out = { ...p, editedAt: now };
+    if (recordSignature(old) !== recordSignature(p)) out.recordChangedAt = now;
+    return out;
   });
 }
 
@@ -1696,7 +1764,10 @@ function personKey(p) {
   return normaliseMsg(p.name || '');
 }
 
+// The copy edited most recently leads. Copies from before edits were timed
+// fall back to the one with the latest activity.
 function pickLater(a, b) {
+  if (a.editedAt || b.editedAt) return (b.editedAt || '') > (a.editedAt || '') ? b : a;
   const ra = activityRank(a) || '', rb = activityRank(b) || '';
   return rb > ra ? b : a;
 }
@@ -5994,12 +6065,21 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.2.1';
+const APP_VERSION = '4.3.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.3.0', date: '2026-12-07', changes: [
+      ['fixed', 'Someone added on one device could vanish at the next sync. Each upload replaced the whole synced copy with what that device held, so a copy left open elsewhere (a phone in the background, a laptop tab) wiped out anything added since it last looked'],
+      ['changed', 'Uploading now reads what is in sync first and combines the two: nobody is lost, and for each person the most recently edited copy leads. Anyone new from another device appears here, with a note saying so'],
+      ['changed', 'Deleting someone now syncs as a record of its own, so combining copies does not bring her back. Merging her back in from the sync history still works'],
+      ['changed', 'Coming back to the app after a minute or more catches up with your other devices first'],
+      ['fixed', 'Sync could show "Syncing" indefinitely if GitHub did not answer. It now gives up after 45 seconds with an error you can retry'],
+    ],
+  },
   {
     version: '4.2.1', date: '2026-12-06', changes: [
       ['fixed', 'A profile or chat screenshot was labelled with an app ("seen") from its look alone, and Hinge and Bumble now look alike. An app is now taken from a screenshot only when its name, logo or wording only that app uses is on screen, and then it is tagged "on screen"'],
@@ -7014,8 +7094,15 @@ function RelationshipTracker() {
   useEffect(() => {
     function onVisibility() {
       if (document.hidden) { hiddenAt.current = Date.now(); return; }
-      if (Lock.enabled() && hiddenAt.current && Date.now() - hiddenAt.current > 5 * 60 * 1000) setLocked(true);
+      const away = hiddenAt.current ? Date.now() - hiddenAt.current : 0;
+      if (Lock.enabled() && away > 5 * 60 * 1000) setLocked(true);
       hiddenAt.current = null;
+      // Back after a minute or more: catch up with other devices before anything
+      // is edited here, rather than working from a copy that may be days old.
+      if (away >= 60 * 1000 && Sync.configured()) {
+        if (Sync.isDirty()) pushToCloudRef.current();
+        else pullFromCloudRef.current(true);
+      }
     }
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
@@ -7066,22 +7153,48 @@ function RelationshipTracker() {
     if (migratingRef.current) return;     // switching to encryption: the switch itself uploads everything
     Sync.markDirty();
     if (pushTimer.current) clearTimeout(pushTimer.current);
-    pushTimer.current = setTimeout(() => { pushToCloud(next); }, 2500);
+    pushTimer.current = setTimeout(() => { pushToCloud(); }, 2500);
   }
 
-  async function pushToCloud(next) {
+  // One upload at a time. A change made while one is under way goes up straight
+  // after it, so two uploads never race each other.
+  const pushingRef = React.useRef(false);
+  const pushToCloudRef = React.useRef(null);
+  const pullFromCloudRef = React.useRef(null);
+  const pushAgainRef = React.useRef(false);
+
+  async function pushToCloud(_ignored, opts) {
     if (!Sync.configured() || !Sync.gistId()) return;
+    if (pushingRef.current) { pushAgainRef.current = true; return; }
+    pushingRef.current = true;
     setSyncState(s2 => ({ ...s2, status: 'syncing', error: '' }));
     try {
-      const stamp = await ghPush(next || peopleRef.current);
-      Sync.clearDirty();
-      setSyncState({ status: 'idle', last: stamp, error: '' });
+      const sent = peopleRef.current;
+      const res = await ghPush(sent, opts);
+      // What came back from other devices joins this one. Anything changed here
+      // during the upload leads, and goes up on the next pass.
+      if (res.combined) {
+        const here = peopleRef.current;
+        const next = here === sent ? res.people : Deleted.apply(mergePeopleLists(here, res.people).people);
+        peopleRef.current = next;
+        setPeople(next);
+        await DataStore.set('people-list', JSON.stringify(next));
+        const gained = next.length - sent.length;
+        if (gained > 0) setNotice('Synced — ' + gained + ' added from your other device' + (gained === 1 ? '' : 's') + '.');
+      }
+      if (peopleRef.current === sent || peopleRef.current === res.people) Sync.clearDirty();
+      setSyncState({ status: 'idle', last: res.updatedAt, error: '' });
     } catch (e) {
       // Locked: the change is safe on this device and goes up after unlocking.
       if (e.code === 'NEED_PASSPHRASE') setSyncState(s2 => ({ ...s2, status: 'locked', error: '' }));
       else setSyncState(s2 => ({ ...s2, status: 'error', error: String(e.message || e) }));
     }
+    pushingRef.current = false;
+    if (pushAgainRef.current) { pushAgainRef.current = false; pushToCloud(); }
   }
+
+  pushToCloudRef.current = () => pushToCloud();
+  pullFromCloudRef.current = a => pullFromCloud(a);
 
   // On startup, take whatever is newer. Mid-session, ask rather than clobber.
   async function pullFromCloud(atStartup) {
@@ -7101,7 +7214,7 @@ function RelationshipTracker() {
 
       if (!remoteIsNewer) {
         if (localCount) {
-          await pushToCloud(peopleRef.current);
+          await pushToCloud();
           // Say so — silence here reads as "the button did nothing".
           if (!atStartup) setNotice('Already up to date. Uploaded this device\'s copy — ' + localCount + ' people.');
         } else {
@@ -7143,7 +7256,8 @@ function RelationshipTracker() {
       const merged = mergePeopleLists(peopleRef.current, remote.people).people;
       setPeople(merged);
       await DataStore.set('people-list', JSON.stringify(merged));
-      await pushToCloud(merged);
+      peopleRef.current = merged;
+      await pushToCloud();
       setNotice('Combined both copies — ' + merged.length + ' people.');
       return;
     }
@@ -7155,15 +7269,25 @@ function RelationshipTracker() {
       setNotice('Using the synced copy (' + remote.people.length + ' people).');
       return;
     }
-    await pushToCloud(peopleRef.current);
+    await pushToCloud(null, { replace: true });
     setNotice('Kept this device and overwrote the synced copy.');
   }
 
   async function restoreFromHistory(incoming, mode) {
+    // Someone brought back counts as edited now, so a deletion recorded earlier
+    // does not remove her again. Anyone still here keeps her own times, so the
+    // newer copy on this device still leads when the two are combined.
+    const now = new Date().toISOString();
+    const here = new Set(peopleRef.current.map(p => p.id));
+    const revived = (incoming || []).map(p => (mode === 'replace' || !here.has(p.id)) ? { ...p, editedAt: now } : p);
     const merged = mode === 'replace'
-      ? incoming
-      : mergePeopleLists(peopleRef.current, incoming).people;
+      ? revived
+      : mergePeopleLists(peopleRef.current, revived).people;
     await persist(merged);
+    if (mode === 'replace') {
+      if (pushTimer.current) clearTimeout(pushTimer.current);
+      await pushToCloud(null, { replace: true });
+    }
     setNotice(mode === 'replace'
       ? 'Rolled back to that version — ' + merged.length + ' people.'
       : 'Merged that version in — ' + merged.length + ' people now.');
@@ -7508,6 +7632,7 @@ function RelationshipTracker() {
     cancelPersonForm();
   }
   async function removePerson(id) {
+    Deleted.add(id);
     await persist(people.filter(p => p.id !== id));
     if (selectedId === id) setSelectedId(null);
   }
@@ -13615,7 +13740,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-06 20:34 GMT';
+const BUILD_STAMP = '2026-12-07 12:23 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -13913,6 +14038,45 @@ const Sync = {
   }
 };
 
+// ---------- Deletions, synced ----------
+// Sync combines copies rather than overwriting, so a deletion has to travel as
+// a record of its own, or the next combine would bring her back. A copy edited
+// after the deletion (a restore) outranks it.
+const Deleted = {
+  KEY: 'rt:deleted',
+  get() {
+    try {
+      const m = JSON.parse(Local.get(this.KEY) || '{}');
+      return m && typeof m === 'object' ? m : {};
+    } catch (e) {
+      return {};
+    }
+  },
+  save(m) {
+    const keep = Object.entries(m).sort((x, y) => String(y[1]).localeCompare(String(x[1]))).slice(0, 500);
+    Local.set(this.KEY, JSON.stringify(Object.fromEntries(keep)));
+  },
+  add(id) {
+    if (!id) return;
+    const m = this.get();
+    m[id] = new Date().toISOString();
+    this.save(m);
+  },
+  absorb(remote) {
+    if (!remote || typeof remote !== 'object') return;
+    const m = this.get();
+    Object.entries(remote).forEach(([id, at]) => {
+      if (typeof at === 'string' && (!m[id] || at > m[id])) m[id] = at;
+    });
+    this.save(m);
+  },
+  // Everyone not deleted, or edited again since.
+  apply(people) {
+    const m = this.get();
+    return (people || []).filter(p => !p || !p.id || !m[p.id] || (p.editedAt || '') > m[p.id]);
+  }
+};
+
 // ---------- What you want from dating (synced, applies to everyone) ----------
 // One default for every entry, set once in Settings. A person can override it.
 // It travels with the synced data (encrypted with everything else), and each
@@ -13965,10 +14129,29 @@ const Prefs = {
     return true;
   }
 };
+
+// GitHub not answering must end in an error he can see and retry, never a
+// "Syncing…" that sits there.
+const SYNC_TIMEOUT_MS = 45000;
+async function fetchWithTimeout(url, options, ms) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms || SYNC_TIMEOUT_MS) : null;
+  try {
+    return await fetch(url, ctrl ? {
+      ...(options || {}),
+      signal: ctrl.signal
+    } : options);
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('GitHub did not answer in time. Check your connection and tap Sync again.');
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 async function ghFetch(path, options) {
   const token = Sync.token();
   if (!token) throw new Error('No sync token set');
-  const res = await fetch('https://api.github.com' + path, {
+  const res = await fetchWithTimeout('https://api.github.com' + path, {
     ...options,
     headers: {
       'Authorization': 'Bearer ' + token,
@@ -13998,7 +14181,7 @@ async function readGistFile(gist) {
   if (!file) return null;
   let content = file.content;
   if (file.truncated && file.raw_url) {
-    const raw = await fetch(file.raw_url);
+    const raw = await fetchWithTimeout(file.raw_url);
     if (!raw.ok) throw new Error('Could not download the full sync file.');
     content = await raw.text();
   }
@@ -14044,6 +14227,7 @@ async function parseSyncContent(content) {
     device: payload.device || '',
     people: Array.isArray(payload.people) ? payload.people.map(backfillPerson) : [],
     prefs: payload.prefs && typeof payload.prefs === 'object' ? payload.prefs : null,
+    deleted: payload.deleted && typeof payload.deleted === 'object' ? payload.deleted : null,
     encrypted: isEncryptedEnvelope(parsed)
   };
 }
@@ -14131,6 +14315,8 @@ async function ghPull(hops) {
     const remote = await parseSyncContent(content);
     if (remote.encrypted && !Sync.encrypted()) Sync.setEncrypted(true);
     remote.prefsAdopted = Prefs.adopt(remote.prefs);
+    Deleted.absorb(remote.deleted);
+    remote.people = Deleted.apply(remote.people);
     return remote;
   } catch (e) {
     if (e.code === 'MOVED' && e.movedTo && n < 2) {
@@ -14172,15 +14358,32 @@ async function ghRevision(version) {
     throw e;
   }
 }
-async function ghPush(people) {
+
+// Uploading never overwrites blind. It reads what is in sync now, combines it
+// with this device's copy (each person's most recently edited copy leads;
+// nothing is dropped except deletions), and uploads the result. A copy left
+// open on another device can no longer wipe out what was added elsewhere.
+// replace: an overwrite he asked for (a rollback, or "keep this device").
+async function ghPush(localPeople, opts) {
   const id = Sync.gistId();
   if (!id) throw new Error('Not connected');
+  const replace = !!(opts && opts.replace);
+  let people = Deleted.apply(localPeople || []);
+  let combined = false;
+  if (!replace) {
+    const remote = await ghPull();
+    if (remote && remote.people && remote.people.length) {
+      people = Deleted.apply(mergePeopleLists(people, remote.people).people);
+      combined = JSON.stringify(people) !== JSON.stringify(localPeople || []);
+    }
+  }
   const updatedAt = new Date().toISOString();
   const payload = {
     updatedAt,
     device: deviceLabel(),
     people,
-    prefs: Prefs.get()
+    prefs: Prefs.get(),
+    deleted: Deleted.get()
   };
   let file, content;
   if (Sync.encrypted()) {
@@ -14214,7 +14417,7 @@ async function ghPush(people) {
     file = GIST_FILE;
     content = JSON.stringify(payload);
   }
-  await ghFetch('/gists/' + id, {
+  await ghFetch('/gists/' + Sync.gistId(), {
     method: 'PATCH',
     body: JSON.stringify({
       files: {
@@ -14225,7 +14428,11 @@ async function ghPush(people) {
     })
   });
   Sync.markPulled(updatedAt);
-  return updatedAt;
+  return {
+    updatedAt,
+    people,
+    combined
+  };
 }
 
 // ---------- Switching sync over to encrypted ----------
@@ -14544,11 +14751,30 @@ function stampRecordChanges(prev, next) {
   const now = new Date().toISOString();
   return (next || []).map(p => {
     const old = before.get(p.id);
-    if (!old || old === p) return p;
-    return recordSignature(old) !== recordSignature(p) ? {
+    // editedAt: when this copy of her was last changed on any device. Sync uses
+    // it to decide which copy leads, and to tell a deletion from a later edit.
+    if (!old) return p.editedAt ? p : {
       ...p,
-      recordChangedAt: now
-    } : p;
+      editedAt: now
+    };
+    if (old === p) return p;
+    const {
+      editedAt: e1,
+      recordChangedAt: r1,
+      ...a
+    } = old;
+    const {
+      editedAt: e2,
+      recordChangedAt: r2,
+      ...b
+    } = p;
+    if (JSON.stringify(a) === JSON.stringify(b)) return p;
+    const out = {
+      ...p,
+      editedAt: now
+    };
+    if (recordSignature(old) !== recordSignature(p)) out.recordChangedAt = now;
+    return out;
   });
 }
 
@@ -14987,7 +15213,11 @@ function daysFromFlatLog(log) {
 function personKey(p) {
   return normaliseMsg(p.name || '');
 }
+
+// The copy edited most recently leads. Copies from before edits were timed
+// fall back to the one with the latest activity.
 function pickLater(a, b) {
+  if (a.editedAt || b.editedAt) return (b.editedAt || '') > (a.editedAt || '') ? b : a;
   const ra = activityRank(a) || '',
     rb = activityRank(b) || '';
   return rb > ra ? b : a;
@@ -19835,12 +20065,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.2.1';
+const APP_VERSION = '4.3.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.3.0',
+  date: '2026-12-07',
+  changes: [['fixed', 'Someone added on one device could vanish at the next sync. Each upload replaced the whole synced copy with what that device held, so a copy left open elsewhere (a phone in the background, a laptop tab) wiped out anything added since it last looked'], ['changed', 'Uploading now reads what is in sync first and combines the two: nobody is lost, and for each person the most recently edited copy leads. Anyone new from another device appears here, with a note saying so'], ['changed', 'Deleting someone now syncs as a record of its own, so combining copies does not bring her back. Merging her back in from the sync history still works'], ['changed', 'Coming back to the app after a minute or more catches up with your other devices first'], ['fixed', 'Sync could show "Syncing" indefinitely if GitHub did not answer. It now gives up after 45 seconds with an error you can retry']]
+}, {
   version: '4.2.1',
   date: '2026-12-06',
   changes: [['fixed', 'A profile or chat screenshot was labelled with an app ("seen") from its look alone, and Hinge and Bumble now look alike. An app is now taken from a screenshot only when its name, logo or wording only that app uses is on screen, and then it is tagged "on screen"'], ['added', 'Your usual app, in Settings: Bumble unless you change it. It is filled in for anyone you add, tagged "usual", unless her screenshot proves another app. Choose None to assume nothing. It syncs with your other settings']]
@@ -20605,8 +20839,14 @@ function RelationshipTracker() {
         hiddenAt.current = Date.now();
         return;
       }
-      if (Lock.enabled() && hiddenAt.current && Date.now() - hiddenAt.current > 5 * 60 * 1000) setLocked(true);
+      const away = hiddenAt.current ? Date.now() - hiddenAt.current : 0;
+      if (Lock.enabled() && away > 5 * 60 * 1000) setLocked(true);
       hiddenAt.current = null;
+      // Back after a minute or more: catch up with other devices before anything
+      // is edited here, rather than working from a copy that may be days old.
+      if (away >= 60 * 1000 && Sync.configured()) {
+        if (Sync.isDirty()) pushToCloudRef.current();else pullFromCloudRef.current(true);
+      }
     }
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
@@ -20655,22 +20895,46 @@ function RelationshipTracker() {
     Sync.markDirty();
     if (pushTimer.current) clearTimeout(pushTimer.current);
     pushTimer.current = setTimeout(() => {
-      pushToCloud(next);
+      pushToCloud();
     }, 2500);
   }
-  async function pushToCloud(next) {
+
+  // One upload at a time. A change made while one is under way goes up straight
+  // after it, so two uploads never race each other.
+  const pushingRef = React.useRef(false);
+  const pushToCloudRef = React.useRef(null);
+  const pullFromCloudRef = React.useRef(null);
+  const pushAgainRef = React.useRef(false);
+  async function pushToCloud(_ignored, opts) {
     if (!Sync.configured() || !Sync.gistId()) return;
+    if (pushingRef.current) {
+      pushAgainRef.current = true;
+      return;
+    }
+    pushingRef.current = true;
     setSyncState(s2 => ({
       ...s2,
       status: 'syncing',
       error: ''
     }));
     try {
-      const stamp = await ghPush(next || peopleRef.current);
-      Sync.clearDirty();
+      const sent = peopleRef.current;
+      const res = await ghPush(sent, opts);
+      // What came back from other devices joins this one. Anything changed here
+      // during the upload leads, and goes up on the next pass.
+      if (res.combined) {
+        const here = peopleRef.current;
+        const next = here === sent ? res.people : Deleted.apply(mergePeopleLists(here, res.people).people);
+        peopleRef.current = next;
+        setPeople(next);
+        await DataStore.set('people-list', JSON.stringify(next));
+        const gained = next.length - sent.length;
+        if (gained > 0) setNotice('Synced — ' + gained + ' added from your other device' + (gained === 1 ? '' : 's') + '.');
+      }
+      if (peopleRef.current === sent || peopleRef.current === res.people) Sync.clearDirty();
       setSyncState({
         status: 'idle',
-        last: stamp,
+        last: res.updatedAt,
         error: ''
       });
     } catch (e) {
@@ -20685,7 +20949,14 @@ function RelationshipTracker() {
         error: String(e.message || e)
       }));
     }
+    pushingRef.current = false;
+    if (pushAgainRef.current) {
+      pushAgainRef.current = false;
+      pushToCloud();
+    }
   }
+  pushToCloudRef.current = () => pushToCloud();
+  pullFromCloudRef.current = a => pullFromCloud(a);
 
   // On startup, take whatever is newer. Mid-session, ask rather than clobber.
   async function pullFromCloud(atStartup) {
@@ -20712,7 +20983,7 @@ function RelationshipTracker() {
       const remoteIsNewer = remote.updatedAt && (!lastPull || remote.updatedAt > lastPull);
       if (!remoteIsNewer) {
         if (localCount) {
-          await pushToCloud(peopleRef.current);
+          await pushToCloud();
           // Say so — silence here reads as "the button did nothing".
           if (!atStartup) setNotice('Already up to date. Uploaded this device\'s copy — ' + localCount + ' people.');
         } else {
@@ -20777,7 +21048,8 @@ function RelationshipTracker() {
       const merged = mergePeopleLists(peopleRef.current, remote.people).people;
       setPeople(merged);
       await DataStore.set('people-list', JSON.stringify(merged));
-      await pushToCloud(merged);
+      peopleRef.current = merged;
+      await pushToCloud();
       setNotice('Combined both copies — ' + merged.length + ' people.');
       return;
     }
@@ -20793,12 +21065,29 @@ function RelationshipTracker() {
       setNotice('Using the synced copy (' + remote.people.length + ' people).');
       return;
     }
-    await pushToCloud(peopleRef.current);
+    await pushToCloud(null, {
+      replace: true
+    });
     setNotice('Kept this device and overwrote the synced copy.');
   }
   async function restoreFromHistory(incoming, mode) {
-    const merged = mode === 'replace' ? incoming : mergePeopleLists(peopleRef.current, incoming).people;
+    // Someone brought back counts as edited now, so a deletion recorded earlier
+    // does not remove her again. Anyone still here keeps her own times, so the
+    // newer copy on this device still leads when the two are combined.
+    const now = new Date().toISOString();
+    const here = new Set(peopleRef.current.map(p => p.id));
+    const revived = (incoming || []).map(p => mode === 'replace' || !here.has(p.id) ? {
+      ...p,
+      editedAt: now
+    } : p);
+    const merged = mode === 'replace' ? revived : mergePeopleLists(peopleRef.current, revived).people;
     await persist(merged);
+    if (mode === 'replace') {
+      if (pushTimer.current) clearTimeout(pushTimer.current);
+      await pushToCloud(null, {
+        replace: true
+      });
+    }
     setNotice(mode === 'replace' ? 'Rolled back to that version — ' + merged.length + ' people.' : 'Merged that version in — ' + merged.length + ' people now.');
   }
   async function connectSync(token) {
@@ -21249,6 +21538,7 @@ function RelationshipTracker() {
     cancelPersonForm();
   }
   async function removePerson(id) {
+    Deleted.add(id);
     await persist(people.filter(p => p.id !== id));
     if (selectedId === id) setSelectedId(null);
   }

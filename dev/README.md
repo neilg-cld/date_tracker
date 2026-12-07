@@ -45,6 +45,7 @@ seeded structured textures — never flat fills or per-pixel noise).
 | `tests/first-impressions.test.js` | Attraction ratings required on every new entry, starting interest, what you want in Settings (synced, newest wins) with per-person override, out-of-date on change, first read after a chat import |
 | `tests/period.test.js` | Start and end worked out from exact dates and following the record; typed end dates stand; old guessed months cleared |
 | `tests/timeline.test.js` | Relationship timeline: bars by start date and stage, periods and filters, month lines, zoom, landscape PDF pages |
+| `tests/sync-merge.test.js` | Two devices on one store: uploads combine rather than overwrite (the Rachael case, which fails on 4.2.1), newest edit leads, deletions sync, restore beats a deletion, catch-up on return, timeouts |
 
 Every important assertion has been checked by breaking the code it guards and
 confirming the test fails.
