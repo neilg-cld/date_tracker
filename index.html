@@ -459,7 +459,15 @@ const { useState, useEffect, useMemo } = React;
 // than folding into Talking Stage, which implies an actual back-and-forth.
 // Every kind of relationship, from first contact to how it finished.
 const STAGES = ['New match', 'Crossed paths', 'Talking Stage', 'Dating', 'Relationship',
-  'Co-habiting', 'Engaged', 'Married', 'Friend-zoned', 'Separated', 'Ended', 'Divorced', 'Annulled'];
+  'Co-habiting', 'Engaged', 'Married', 'Friend-zoned', 'Gone quiet', 'Leaving it open', 'On hold',
+  'Separated', 'Ended', 'Divorced', 'Annulled'];
+// Unsettled: not over, not moving. Each lasts on the timeline until it ends or picks up again.
+const QUIET_STAGES = ['Gone quiet', 'Leaving it open', 'On hold'];
+const STAGE_MEANING = {
+  'Gone quiet': 'No contact either way, and you have not called it.',
+  'Leaving it open': 'Not chasing it, but you would pick it up again if the timing is right.',
+  'On hold': 'Paused for a reason — travel, work, something going on for one of you.',
+};
 // Where it is over. Separated is not: it is a state of its own, often for years.
 const END_STAGES = ['Ended', 'Divorced', 'Annulled'];
 function isEndStage(stage) { return END_STAGES.includes(stage); }
@@ -2538,6 +2546,25 @@ function closureState(person) {
   else if (monthsAgo <= 12) label = 'Ended ' + formatSpan(monthsAgo) + ' ago';
   else label = 'History — ' + formatSpan(monthsAgo) + ' ago';
   return { closed: true, label, monthsAgo };
+}
+
+// Time to ask where it stands: live, nothing booked, and no contact recorded
+// for three weeks — or one of the unsettled statuses held for two months with
+// still nothing. Asking again waits a fortnight after he answers.
+const STATUS_CHECK_DAYS = 21, STATUS_STILL_DAYS = 60, STATUS_SNOOZE_DAYS = 14;
+function statusCheck(person) {
+  const stage = person.stage || '';
+  if (isEndStage(stage) || COMMITTED_STAGES.includes(stage) || stage === 'Friend-zoned') return null;
+  if (person.statusCheckedAt && daysBetween(person.statusCheckedAt, TODAY()) < STATUS_SNOOZE_DAYS) return null;
+  if ((person.dates || []).some(d => d.status === 'Upcoming' && d.date >= TODAY())) return null;
+  const quiet = daysQuiet(person);
+  if (quiet === null) return null;
+  if (QUIET_STAGES.includes(stage)) {
+    const h = sortStageHistory(person.stageHistory || []).filter(x => x.stage === stage).pop();
+    const held = h ? daysBetween(h.date, TODAY()) : quiet;
+    return quiet >= STATUS_STILL_DAYS && held >= STATUS_STILL_DAYS ? { kind: 'still', days: quiet } : null;
+  }
+  return quiet >= STATUS_CHECK_DAYS ? { kind: 'quiet', days: quiet } : null;
 }
 
 // Live but gone quiet for a season with nothing booked: worth asking about.
@@ -5167,6 +5194,9 @@ const stageBadgeClass = {
   'Engaged': 'bg-orange-50 text-orange-800',
   'Married': 'bg-rose-50 text-rose-800',
   'Friend-zoned': 'bg-amber-50 text-amber-800',
+  'Gone quiet': 'bg-stone-100 text-stone-600',
+  'Leaving it open': 'bg-emerald-50 text-emerald-800',
+  'On hold': 'bg-amber-50 text-amber-800',
   'Separated': 'bg-stone-200 text-stone-700',
   'Ended': 'bg-stone-200 text-stone-600',
   'Divorced': 'bg-stone-200 text-stone-600',
@@ -5348,6 +5378,9 @@ function buildCoachContext(person, brief) {
   if (['Co-habiting', 'Engaged', 'Married'].includes(person.stage)) {
     lines.push('This is a committed relationship (' + person.stage.toLowerCase() + '), not dating. Advise on keeping it healthy and '
       + 'on what is actually happening between them — not on attraction tactics, pursuit or keeping options open.');
+  } else if (QUIET_STAGES.includes(person.stage)) {
+    lines.push('He has marked this "' + person.stage + '": ' + STAGE_MEANING[person.stage] + ' Respect that — do not push him '
+      + 'to chase her. Say what, if anything, would be worth doing, and when it would be time to call it over.');
   } else if (person.stage === 'Separated') {
     lines.push('They are separated. Do not push him either way: be clear-eyed about what the record shows, and practical about '
       + 'whatever he is dealing with now.');
@@ -6272,12 +6305,20 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.8.0';
+const APP_VERSION = '4.9.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.9.0', date: '2026-12-22', changes: [
+      ['added', 'Where does it stand? When there has been no contact for three weeks and nothing is booked, her page asks — Still on, Gone quiet, Leaving it open, On hold, Ghosted, or It\'s over — and her card on the home screen says "update status". Answer "still on" and it asks again in a fortnight'],
+      ['added', 'Three new statuses for the unsettled in-between: Gone quiet, Leaving it open, On hold. Each starts from the last contact and lasts on the timeline until it ends or picks up again. Two months on with still nothing, the app asks again'],
+      ['changed', 'The coaches are told what these statuses mean, and not to push you to chase'],
+      ['added', 'Highlights lines are now written by the AI from the record and your notes — her profile notes, date write-ups and chemistry, where you stand, how it ended — so a line can say "One walk, no spark, still friendly". Brief, never more than 15 words, and discreet: nothing intimate or private. Rewritten whenever the record changes; until then the counted line shows. Your own line still wins'],
+    ],
+  },
   {
     version: '4.8.0', date: '2026-12-22', changes: [
       ['added', 'Highlights: tap the line on a card to change it there and then. It asks for your fingerprint or face (or the app passcode) first, so a friend holding the phone can look but not edit. Once unlocked it stays unlocked until you close Highlights. Clear the line to go back to the automatic one'],
@@ -7787,6 +7828,28 @@ function RelationshipTracker() {
 
   // For contact that leaves no screenshot — a phone call, a voice note, bumping
   // into her — so the quiet counter reflects reality.
+  // His answer to "where does it stand?". An unsettled status starts from the
+  // last contact (that is when it went quiet); an ending is dated the same way.
+  async function answerStatusCheck(choice) {
+    if (!selected) return;
+    const id = selected.id;
+    await persist(peopleRef.current.map(p => {
+      if (p.id !== id) return p;
+      const hist = sortStageHistory(p.stageHistory || []);
+      const lastStage = hist.length ? hist[hist.length - 1].date : '';
+      const lastContact = lastRealActivity(p) || TODAY();
+      const from = lastStage && lastStage > lastContact ? lastStage : lastContact;
+      if (choice === 'keep') return { ...p, statusCheckedAt: TODAY() };
+      if (choice === 'ghosted' || choice === 'over') {
+        return { ...p, stage: 'Ended', endDate: from, endDateSource: 'auto',
+          endReason: choice === 'ghosted' ? 'Ghosted' : (p.endReason || ''),
+          stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, 'Ended', from)), statusCheckedAt: TODAY() };
+      }
+      return { ...p, stage: choice, stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, choice, from)), statusCheckedAt: TODAY() };
+    }));
+    if (choice === 'ghosted' || choice === 'over') setNotice('Marked as over, from the last contact. Add how it ended under Edit if you like.');
+  }
+
   async function closeOutRelationship() {
     if (!selected) return;
     const end = selected.endDate || lastRealActivity(selected) || TODAY();
@@ -8437,7 +8500,17 @@ function RelationshipTracker() {
       )}
       {showHighlights && (
         <HighlightsView people={people} onClose={() => setShowHighlights(false)}
-          onSaveLine={async (id, text) => { await persist(peopleRef.current.map(p => p.id === id ? { ...p, highlight: text } : p)); }} />
+          onSaveLine={async (id, text) => { await persist(peopleRef.current.map(p => p.id === id ? { ...p, highlight: text } : p)); }}
+          onRefreshLines={async (stale) => {
+            try {
+              const lines = await generateHighlightLines(stale);
+              const at = new Date().toISOString();
+              const basis = Object.fromEntries(stale.map(p => [p.id, highlightBasis(p)]));
+              if (Object.keys(lines).length) {
+                await persist(peopleRef.current.map(p => lines[p.id] ? { ...p, highlightAI: { line: lines[p.id], basis: basis[p.id], at } } : p));
+              }
+            } catch (e) { /* the rule-based lines stay; nothing to tell a friend about */ }
+          }} />
       )}
       {showTimeline && (
         <LifetimeTimeline people={people} onClose={() => setShowTimeline(false)}
@@ -8616,6 +8689,7 @@ function RelationshipTracker() {
             onEditDate={startEditDate}
             onCalendar={(d) => addDateToCalendar(d, 'google')}
             onResolvePast={resolvePastDate}
+            onStatus={answerStatusCheck}
             onStepDone={markCoachStepDone}
             onRefresh={refreshCoachRead}
             coachBusy={coachBusyIds.includes(selected.id)}
@@ -9022,6 +9096,7 @@ function RelationshipTracker() {
                     {quiet !== null && quiet >= 7 && !hasUpcoming && (
                       <div className={`mt-1 flex items-center gap-1 text-xs ${quiet >= 21 ? 'text-red-700' : 'text-amber-700'}`}>
                         <MessageCircle className="w-3 h-3" />No contact logged in {formatGap(quiet)}
+                        {statusCheck(p) && <span className="ml-1 font-medium underline" data-status-due>· update status</span>}
                       </div>
                     )}
                     {isEndStage(p.stage) && (() => {
@@ -9474,8 +9549,8 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
           </span>
           <input type="checkbox" checked={!!form.hideFromHighlights} onChange={e => setForm(f => ({ ...f, hideFromHighlights: e.target.checked }))} className="w-4 h-4" />
         </label>
-        <Field label="Highlight line (optional)" hint={'Five words or fewer, kept light. Blank uses the automatic one: "' + highlightLine({ ...form, highlight: '' }) + '"'}>
-          <input value={form.highlight || ''} maxLength={40} onChange={e => setForm(f => ({ ...f, highlight: e.target.value }))} data-highlight-input
+        <Field label="Highlight line (optional)" hint={'Brief and light — up to 15 words. Blank uses the automatic one: "' + highlightLine({ ...form, highlight: '' }) + '"'}>
+          <input value={form.highlight || ''} maxLength={110} onChange={e => setForm(f => ({ ...f, highlight: e.target.value }))} data-highlight-input
             className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
         </Field>
         {form.stageWas && form.stage !== form.stageWas && !isEndStage(form.stage) && (
@@ -10265,7 +10340,7 @@ function ProfileReview({ profile: raw, onDropInterest, onDropPrompt }) {
 const STAGE_BAR_COLOUR = {
   'New match': '#a8a29e', 'Crossed paths': '#14b8a6', 'Talking Stage': '#0ea5e9',
   'Dating': '#10b981', 'Relationship': '#8b5cf6', 'Co-habiting': '#c026d3', 'Engaged': '#f97316', 'Married': '#e11d48',
-  'Friend-zoned': '#f59e0b', 'Separated': '#78716c', 'Ended': '#d6d3d1', 'Divorced': '#d6d3d1', 'Annulled': '#d6d3d1',
+  'Friend-zoned': '#f59e0b', 'Gone quiet': '#b8a9c9', 'Leaving it open': '#7fc8b0', 'On hold': '#e6c87a', 'Separated': '#78716c', 'Ended': '#d6d3d1', 'Divorced': '#d6d3d1', 'Annulled': '#d6d3d1',
 };
 
 // Soft hyphen so "Relationship" breaks as Relation-/ship in a narrow cell
@@ -11384,7 +11459,38 @@ function CoachSteps({ person, onStepDone, onRefresh, busy, error }) {
   );
 }
 
-function NextUpCard({ person, onEditDate, onCalendar, onResolvePast, onStepDone, onRefresh, coachBusy, coachError, onAddDate }) {
+function StatusCheck({ person, onStatus }) {
+  const check = statusCheck(person);
+  if (!check || !onStatus) return null;
+  const pn = PN(person);
+  const still = check.kind === 'still';
+  const options = [
+    ...(still ? [['keep', 'Still ' + person.stage.toLowerCase()]] : [['keep', 'Still on — just quiet']]),
+    ...QUIET_STAGES.filter(st => st !== person.stage).map(st => [st, st]),
+    ['ghosted', 'Ghosted — it\'s over'],
+    ['over', 'It\'s over'],
+  ];
+  return (
+    <div className="border border-amber-300 bg-amber-50 rounded-md p-3 mb-3" data-status-check={check.kind}>
+      <p className="text-sm text-stone-800 font-medium">
+        {still
+          ? 'Marked "' + person.stage + '" and no contact for ' + formatGap(check.days) + '. Still the case?'
+          : 'No contact recorded for ' + formatGap(check.days) + '. Where does it stand?'}
+      </p>
+      <p className="text-xs text-stone-600 mt-0.5">Be honest — the timeline, Highlights and the coaches all go by it.</p>
+      <div className="flex flex-wrap gap-1.5 mt-2">
+        {options.map(([k, label]) => (
+          <button key={k} type="button" onClick={() => onStatus(k)} data-status-choice={k} title={STAGE_MEANING[k] || ''}
+            className={`text-xs rounded-md px-2 py-1 ${k === 'ghosted' || k === 'over' ? 'border border-stone-400 text-stone-700' : 'bg-white border border-amber-300 text-amber-900'}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function NextUpCard({ person, onEditDate, onCalendar, onResolvePast, onStepDone, onRefresh, coachBusy, coachError, onAddDate, onStatus }) {
   const upcoming = (person.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY())
     .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
   const unresolved = unresolvedDates(person);
@@ -11395,6 +11501,7 @@ function NextUpCard({ person, onEditDate, onCalendar, onResolvePast, onStepDone,
   return (
     <div className="bg-white border border-stone-200 rounded-lg p-3 mb-4" data-next-up>
       <h3 className="text-sm font-semibold text-stone-700 mb-2">Next up</h3>
+      <StatusCheck person={person} onStatus={onStatus} />
 
       {upcoming.map(d => (
         <div key={d.id} className="border border-emerald-200 bg-emerald-50 rounded-md p-2.5 mb-2" data-next-date>
@@ -12875,13 +12982,16 @@ const TL_COLOURS = {
   'Engaged': '#ec4899',
   'Married': '#ff1a1a',
   'Friend-zoned': '#ca8a04',
+  'Gone quiet': '#b8a9c9',
+  'Leaving it open': '#7fc8b0',
+  'On hold': '#e6c87a',
   'Separated': '#44403c',
   [TL_UNKNOWN]: '#f5f5f4',
 };
 
 // How far it went, for reading what the record implies. Side states sit level
 // with dating so nothing is inferred past them.
-const STAGE_DEPTH = { 'New match': 0, 'Crossed paths': 0, 'Talking Stage': 1, 'Dating': 2, 'Friend-zoned': 2.5,
+const STAGE_DEPTH = { 'New match': 0, 'Crossed paths': 0, 'Talking Stage': 1, 'Dating': 2, 'Friend-zoned': 2.5, 'Gone quiet': 2.5, 'Leaving it open': 2.5, 'On hold': 2.5,
   'Relationship': 3, 'Co-habiting': 4, 'Engaged': 5, 'Married': 6, 'Separated': 7, 'Ended': 8, 'Divorced': 8, 'Annulled': 8 };
 
 // Changes the record shows even where the stage was never moved by hand: the
@@ -13365,7 +13475,7 @@ function LifetimeTimeline({ people, onClose, onOpenPerson }) {
 
 // ---------- Highlights ----------
 // Swipe through everyone, newest first: photo, name and age, where, when,
-// and a light line of five words or fewer — something to show a friend
+// and a light line, brief and never over 15 words — something to show a friend
 // without giving anything away. Worked out from the record each time, so it
 // moves on as chats and dates come in. A line set on her page overrides it.
 
@@ -13374,8 +13484,16 @@ function monthsBetweenDays(a, b) {
   return Math.max(0, Math.round((tlDay(b) - tlDay(a)) / 30.4));
 }
 
+// What Highlights shows: his own line, else the AI's line if it was written
+// from the record as it stands now, else the line worked out by rule.
 function highlightLine(person) {
   if (person.highlight && String(person.highlight).trim()) return String(person.highlight).trim();
+  const ai = person.highlightAI;
+  if (ai && ai.line && ai.basis === highlightBasis(person)) return ai.line;
+  return ruleHighlightLine(person);
+}
+
+function ruleHighlightLine(person) {
   const pn = PN(person);
   const stage = person.stage || 'New match';
   const hist = sortStageHistory(person.stageHistory || []);
@@ -13397,6 +13515,10 @@ function highlightLine(person) {
   if (stage === 'Divorced') return 'Married, then divorced';
   if (stage === 'Annulled') return 'Married, then annulled';
   if (stage === 'Friend-zoned') return dates ? plural(dates, 'date') + ', now friends' : 'Now just friends';
+
+  if (stage === 'Gone quiet') return dates ? plural(dates, 'date') + ', then it went quiet' : 'Went quiet before a date';
+  if (stage === 'Leaving it open') return dates ? plural(dates, 'date') + ', door left open' : 'Leaving the door open';
+  if (stage === 'On hold') return dates ? plural(dates, 'date') + ', on hold for now' : 'On hold for now';
 
   if (stage === 'Relationship') {
     const m = monthsBetweenDays(since('Relationship') || relStartDate(person), TODAY());
@@ -13442,6 +13564,81 @@ function cleanLocation(loc) {
     .trim();
 }
 
+// ---------- Highlight lines from the AI ----------
+// The rules can count dates; they cannot read "no spark", "she moved to
+// Cork" or "we agreed to stay friends" out of his notes. The AI reads the
+// facts and his notes and writes the line, light and discreet. Each line is
+// kept with a fingerprint of what it was written from, so it is rewritten
+// when anything changes and never shown out of date.
+const HIGHLIGHT_PROMPT_VERSION = 'h1';
+const HIGHLIGHT_PROMPT = `You write the one-line captions for "Highlights": a man swipes through the people he has dated to show a friend. Each person gets ONE line saying, lightly, how it went or where it stands.
+
+Rules for every line:
+- Brief: aim for 3 to 8 words. Never more than 15.
+- Light, warm or wry — the way you would sum it up to a friend over a drink. Never bitter or mocking about her.
+- Discreet: nothing intimate or sexual, nothing about health, family troubles, money, work problems or anything she told him in confidence. No quotes, no other people's names, no places more precise than a town.
+- True to the record. Use his notes when they say something the facts do not ("no chemistry", "she moved away", "we stayed friends"), but do not invent anything.
+- The status is his word on where it stands: "Gone quiet", "Leaving it open" and "On hold" are not over; "Ended", "Divorced" and "Annulled" are. A live one should read as live.
+- Write about her in the third person or as a situation ("3 dates, then the spark faded"), never to her. Use the pronouns given.
+
+Return JSON only: {"lines": [{"id": "...", "line": "..."}]} with one entry for every person below.`;
+
+function highlightFacts(person) {
+  const pn = PN(person);
+  const hist = sortStageHistory(person.stageHistory || []);
+  const done = (person.dates || []).filter(d => d && d.status === 'Completed').sort((a, b) => a.date.localeCompare(b.date));
+  const cut = (t, n) => { t = String(t || '').trim().replace(/\s+/g, ' '); return t.length > n ? t.slice(0, n) + '…' : t; };
+  const L = [];
+  L.push('Pronouns: ' + pn.she + '/' + pn.her);
+  L.push('Status: ' + (person.stage || 'New match') + (hist.length ? ' (stages: ' + hist.map(h => h.stage + ' ' + h.date).join(', ') + ')' : ''));
+  const start = relStartDate(person), end = relEndDate(person);
+  if (start) L.push('Ran: ' + start + ' to ' + (end || 'now'));
+  const o = person.origin || {};
+  if (o.how) L.push('Met: ' + originChannel(o));
+  L.push('Dates that happened: ' + done.length + ((person.dates || []).some(d => d.status === 'Upcoming' && d.date >= TODAY()) ? ', another booked' : ''));
+  done.slice(-4).forEach(d => {
+    const r = [d.chemistry ? 'chemistry ' + d.chemistry + '/5' : '', d.connection ? 'connection ' + d.connection + '/5' : ''].filter(Boolean).join(', ');
+    if (r || d.notes) L.push('  Date ' + d.date + (r ? ' (' + r + ')' : '') + (d.notes ? ': ' + cut(d.notes, 220) : ''));
+  });
+  const days = person.conversationDays || [];
+  L.push('Chat days logged: ' + days.length + (days.length && !days.some(d => (d.points || []).some(p => p && p.from === 'she')) ? ' (she never replied)' : ''));
+  days.slice(-3).forEach(d => { if (d.headline) L.push('  Chat ' + d.date + ': ' + cut(d.headline, 140)); });
+  const last = lastRealActivity(person);
+  if (last) L.push('Last contact: ' + last);
+  if (person.endReason) L.push('How it ended: ' + person.endReason);
+  if (person.endNotes) L.push('His notes on the ending: ' + cut(person.endNotes, 300));
+  if (person.notes) L.push('His notes: ' + cut(person.notes, 400));
+  if (person.myRead && person.myRead.notes) L.push('His notes on where he stands: ' + cut(person.myRead.notes, 300));
+  return L.join('\n');
+}
+
+function highlightBasis(person) {
+  const text = HIGHLIGHT_PROMPT_VERSION + '|' + highlightFacts(person);
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+function needsHighlightAI(person) {
+  if (person.hideFromHighlights || (person.highlight && String(person.highlight).trim())) return false;
+  return !(person.highlightAI && person.highlightAI.basis === highlightBasis(person));
+}
+
+// One call for up to 15 people. Lines longer than 15 words are cut back.
+async function generateHighlightLines(people) {
+  const out = {};
+  for (let i = 0; i < people.length; i += 15) {
+    const batch = people.slice(i, i + 15);
+    const text = batch.map(p => 'PERSON id=' + p.id + '\n' + highlightFacts(p)).join('\n\n') + '\n\n' + HIGHLIGHT_PROMPT;
+    const result = await callVision([{ type: 'text', text }], 900);
+    (result && Array.isArray(result.lines) ? result.lines : []).forEach(r => {
+      const line = String((r && r.line) || '').trim().replace(/^["“]|["”]$/g, '').split(/\s+/).slice(0, 15).join(' ');
+      if (r && r.id && line) out[r.id] = line;
+    });
+  }
+  return out;
+}
+
 function highlightRange(person) {
   const start = relStartDate(person);
   if (!start) return '';
@@ -13465,8 +13662,18 @@ function highlightCards(people) {
   }).sort((a, b) => (b.start || '0').localeCompare(a.start || '0') || a.name.localeCompare(b.name));
 }
 
-function HighlightsView({ people, onClose, onSaveLine }) {
+function HighlightsView({ people, onClose, onSaveLine, onRefreshLines }) {
   const cards = useMemo(() => highlightCards(people), [people]);
+  const [refreshing, setRefreshing] = useState(false);
+  // Lines out of step with the record are rewritten in the background; until
+  // then the rule-based line shows, so nothing out of date is ever on screen.
+  useEffect(() => {
+    if (!onRefreshLines || !Local.get('anthropic-api-key')) return;
+    const stale = (people || []).filter(needsHighlightAI);
+    if (!stale.length) return;
+    setRefreshing(true);
+    onRefreshLines(stale).finally(() => setRefreshing(false));
+  }, []);
   const [i, setI] = useState(0);
   // Changing a line here needs the phone's own unlock (or the app passcode),
   // so a friend holding the phone can look but not edit. Once checked, it
@@ -13519,7 +13726,7 @@ function HighlightsView({ people, onClose, onSaveLine }) {
   return (
     <div className="fixed inset-0 z-50 flex flex-col" style={{ background: '#0c0a09' }} data-highlights>
       <div className="flex items-center justify-between px-4 py-3 text-white shrink-0">
-        <div className="text-sm" style={{ opacity: 0.7 }} data-highlight-count>{cards.length ? (i + 1) + ' of ' + cards.length : ''}</div>
+        <div className="text-sm" style={{ opacity: 0.7 }} data-highlight-count>{cards.length ? (i + 1) + ' of ' + cards.length : ''}{refreshing ? ' · updating lines…' : ''}</div>
         <h3 className="font-serif text-lg">Highlights</h3>
         <button type="button" onClick={onClose} aria-label="Close highlights" className="p-1.5 text-white"><X className="w-5 h-5" /></button>
       </div>
@@ -13547,9 +13754,9 @@ function HighlightsView({ people, onClose, onSaveLine }) {
                       <button type="button" onClick={checkCode} className="text-sm font-medium rounded-md px-3 py-2" style={{ background: '#ffffff', color: '#1c1917' }}>Unlock</button>
                     </div>
                   ) : (<>
-                    <input value={editing.text} maxLength={40} autoFocus onChange={e => setEditing(x => ({ ...x, text: e.target.value }))}
+                    <input value={editing.text} maxLength={110} autoFocus onChange={e => setEditing(x => ({ ...x, text: e.target.value }))}
                       aria-label="Highlight line" className="w-full rounded-md px-3 py-2 text-sm" style={{ color: '#1c1917' }} data-highlight-edit-input />
-                    <div className="text-[11px]" style={{ opacity: 0.8 }}>Five words or fewer. Clear it for the automatic line: “{c.autoLine}”</div>
+                    <div className="text-[11px]" style={{ opacity: 0.8 }}>Brief and light — up to 15 words. Clear it for the automatic line: “{c.autoLine}”</div>
                   </>)}
                   <div className="flex gap-2">
                     {!editing.pending && <button type="button" onClick={saveLine} className="text-sm font-medium rounded-md px-3 py-1.5" style={{ background: '#ffffff', color: '#1c1917' }} data-highlight-save>Save</button>}
@@ -14340,7 +14547,14 @@ const {
 // running into her again. Both are real, trackable states worth naming rather
 // than folding into Talking Stage, which implies an actual back-and-forth.
 // Every kind of relationship, from first contact to how it finished.
-const STAGES = ['New match', 'Crossed paths', 'Talking Stage', 'Dating', 'Relationship', 'Co-habiting', 'Engaged', 'Married', 'Friend-zoned', 'Separated', 'Ended', 'Divorced', 'Annulled'];
+const STAGES = ['New match', 'Crossed paths', 'Talking Stage', 'Dating', 'Relationship', 'Co-habiting', 'Engaged', 'Married', 'Friend-zoned', 'Gone quiet', 'Leaving it open', 'On hold', 'Separated', 'Ended', 'Divorced', 'Annulled'];
+// Unsettled: not over, not moving. Each lasts on the timeline until it ends or picks up again.
+const QUIET_STAGES = ['Gone quiet', 'Leaving it open', 'On hold'];
+const STAGE_MEANING = {
+  'Gone quiet': 'No contact either way, and you have not called it.',
+  'Leaving it open': 'Not chasing it, but you would pick it up again if the timing is right.',
+  'On hold': 'Paused for a reason — travel, work, something going on for one of you.'
+};
 // Where it is over. Separated is not: it is a state of its own, often for years.
 const END_STAGES = ['Ended', 'Divorced', 'Annulled'];
 function isEndStage(stage) {
@@ -14597,7 +14811,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-22 16:54 GMT';
+const BUILD_STAMP = '2026-12-22 17:06 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -16990,6 +17204,33 @@ function closureState(person) {
     label,
     monthsAgo
   };
+}
+
+// Time to ask where it stands: live, nothing booked, and no contact recorded
+// for three weeks — or one of the unsettled statuses held for two months with
+// still nothing. Asking again waits a fortnight after he answers.
+const STATUS_CHECK_DAYS = 21,
+  STATUS_STILL_DAYS = 60,
+  STATUS_SNOOZE_DAYS = 14;
+function statusCheck(person) {
+  const stage = person.stage || '';
+  if (isEndStage(stage) || COMMITTED_STAGES.includes(stage) || stage === 'Friend-zoned') return null;
+  if (person.statusCheckedAt && daysBetween(person.statusCheckedAt, TODAY()) < STATUS_SNOOZE_DAYS) return null;
+  if ((person.dates || []).some(d => d.status === 'Upcoming' && d.date >= TODAY())) return null;
+  const quiet = daysQuiet(person);
+  if (quiet === null) return null;
+  if (QUIET_STAGES.includes(stage)) {
+    const h = sortStageHistory(person.stageHistory || []).filter(x => x.stage === stage).pop();
+    const held = h ? daysBetween(h.date, TODAY()) : quiet;
+    return quiet >= STATUS_STILL_DAYS && held >= STATUS_STILL_DAYS ? {
+      kind: 'still',
+      days: quiet
+    } : null;
+  }
+  return quiet >= STATUS_CHECK_DAYS ? {
+    kind: 'quiet',
+    days: quiet
+  } : null;
 }
 
 // Live but gone quiet for a season with nothing booked: worth asking about.
@@ -20040,6 +20281,9 @@ const stageBadgeClass = {
   'Engaged': 'bg-orange-50 text-orange-800',
   'Married': 'bg-rose-50 text-rose-800',
   'Friend-zoned': 'bg-amber-50 text-amber-800',
+  'Gone quiet': 'bg-stone-100 text-stone-600',
+  'Leaving it open': 'bg-emerald-50 text-emerald-800',
+  'On hold': 'bg-amber-50 text-amber-800',
   'Separated': 'bg-stone-200 text-stone-700',
   'Ended': 'bg-stone-200 text-stone-600',
   'Divorced': 'bg-stone-200 text-stone-600',
@@ -20226,6 +20470,8 @@ function buildCoachContext(person, brief) {
   lines.push('Stage: ' + person.stage);
   if (['Co-habiting', 'Engaged', 'Married'].includes(person.stage)) {
     lines.push('This is a committed relationship (' + person.stage.toLowerCase() + '), not dating. Advise on keeping it healthy and ' + 'on what is actually happening between them — not on attraction tactics, pursuit or keeping options open.');
+  } else if (QUIET_STAGES.includes(person.stage)) {
+    lines.push('He has marked this "' + person.stage + '": ' + STAGE_MEANING[person.stage] + ' Respect that — do not push him ' + 'to chase her. Say what, if anything, would be worth doing, and when it would be time to call it over.');
   } else if (person.stage === 'Separated') {
     lines.push('They are separated. Do not push him either way: be clear-eyed about what the record shows, and practical about ' + 'whatever he is dealing with now.');
   }
@@ -21158,12 +21404,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.8.0';
+const APP_VERSION = '4.9.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.9.0',
+  date: '2026-12-22',
+  changes: [['added', 'Where does it stand? When there has been no contact for three weeks and nothing is booked, her page asks — Still on, Gone quiet, Leaving it open, On hold, Ghosted, or It\'s over — and her card on the home screen says "update status". Answer "still on" and it asks again in a fortnight'], ['added', 'Three new statuses for the unsettled in-between: Gone quiet, Leaving it open, On hold. Each starts from the last contact and lasts on the timeline until it ends or picks up again. Two months on with still nothing, the app asks again'], ['changed', 'The coaches are told what these statuses mean, and not to push you to chase'], ['added', 'Highlights lines are now written by the AI from the record and your notes — her profile notes, date write-ups and chemistry, where you stand, how it ended — so a line can say "One walk, no spark, still friendly". Brief, never more than 15 words, and discreet: nothing intimate or private. Rewritten whenever the record changes; until then the counted line shows. Your own line still wins']]
+}, {
   version: '4.8.0',
   date: '2026-12-22',
   changes: [['added', 'Highlights: tap the line on a card to change it there and then. It asks for your fingerprint or face (or the app passcode) first, so a friend holding the phone can look but not edit. Once unlocked it stays unlocked until you close Highlights. Clear the line to go back to the automatic one'], ['changed', 'Highlights: the distance dating apps add to a location ("3 km away", "5 miles away") is left off']]
@@ -22509,6 +22759,41 @@ function RelationshipTracker() {
 
   // For contact that leaves no screenshot — a phone call, a voice note, bumping
   // into her — so the quiet counter reflects reality.
+  // His answer to "where does it stand?". An unsettled status starts from the
+  // last contact (that is when it went quiet); an ending is dated the same way.
+  async function answerStatusCheck(choice) {
+    if (!selected) return;
+    const id = selected.id;
+    await persist(peopleRef.current.map(p => {
+      if (p.id !== id) return p;
+      const hist = sortStageHistory(p.stageHistory || []);
+      const lastStage = hist.length ? hist[hist.length - 1].date : '';
+      const lastContact = lastRealActivity(p) || TODAY();
+      const from = lastStage && lastStage > lastContact ? lastStage : lastContact;
+      if (choice === 'keep') return {
+        ...p,
+        statusCheckedAt: TODAY()
+      };
+      if (choice === 'ghosted' || choice === 'over') {
+        return {
+          ...p,
+          stage: 'Ended',
+          endDate: from,
+          endDateSource: 'auto',
+          endReason: choice === 'ghosted' ? 'Ghosted' : p.endReason || '',
+          stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, 'Ended', from)),
+          statusCheckedAt: TODAY()
+        };
+      }
+      return {
+        ...p,
+        stage: choice,
+        stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, choice, from)),
+        statusCheckedAt: TODAY()
+      };
+    }));
+    if (choice === 'ghosted' || choice === 'over') setNotice('Marked as over, from the last contact. Add how it ended under Edit if you like.');
+  }
   async function closeOutRelationship() {
     if (!selected) return;
     const end = selected.endDate || lastRealActivity(selected) || TODAY();
@@ -23262,6 +23547,23 @@ function RelationshipTracker() {
         ...p,
         highlight: text
       } : p));
+    },
+    onRefreshLines: async stale => {
+      try {
+        const lines = await generateHighlightLines(stale);
+        const at = new Date().toISOString();
+        const basis = Object.fromEntries(stale.map(p => [p.id, highlightBasis(p)]));
+        if (Object.keys(lines).length) {
+          await persist(peopleRef.current.map(p => lines[p.id] ? {
+            ...p,
+            highlightAI: {
+              line: lines[p.id],
+              basis: basis[p.id],
+              at
+            }
+          } : p));
+        }
+      } catch (e) {/* the rule-based lines stay; nothing to tell a friend about */}
     }
   }), showTimeline && /*#__PURE__*/React.createElement(LifetimeTimeline, {
     people: people,
@@ -23429,6 +23731,7 @@ function RelationshipTracker() {
       onEditDate: startEditDate,
       onCalendar: d => addDateToCalendar(d, 'google'),
       onResolvePast: resolvePastDate,
+      onStatus: answerStatusCheck,
       onStepDone: markCoachStepDone,
       onRefresh: refreshCoachRead,
       coachBusy: coachBusyIds.includes(selected.id),
@@ -23831,7 +24134,10 @@ function RelationshipTracker() {
       className: `mt-1 flex items-center gap-1 text-xs ${quiet >= 21 ? 'text-red-700' : 'text-amber-700'}`
     }, /*#__PURE__*/React.createElement(MessageCircle, {
       className: "w-3 h-3"
-    }), "No contact logged in ", formatGap(quiet)), isEndStage(p.stage) && (() => {
+    }), "No contact logged in ", formatGap(quiet), statusCheck(p) && /*#__PURE__*/React.createElement("span", {
+      className: "ml-1 font-medium underline",
+      "data-status-due": true
+    }, "· update status")), isEndStage(p.stage) && (() => {
       const span = relSpanMonths(p);
       const closure = closureState(p);
       return /*#__PURE__*/React.createElement("div", {
@@ -24432,13 +24738,13 @@ function PersonFormModal({
     className: "w-4 h-4"
   })), /*#__PURE__*/React.createElement(Field, {
     label: "Highlight line (optional)",
-    hint: 'Five words or fewer, kept light. Blank uses the automatic one: "' + highlightLine({
+    hint: 'Brief and light — up to 15 words. Blank uses the automatic one: "' + highlightLine({
       ...form,
       highlight: ''
     }) + '"'
   }, /*#__PURE__*/React.createElement("input", {
     value: form.highlight || '',
-    maxLength: 40,
+    maxLength: 110,
     onChange: e => setForm(f => ({
       ...f,
       highlight: e.target.value
@@ -25452,6 +25758,9 @@ const STAGE_BAR_COLOUR = {
   'Engaged': '#f97316',
   'Married': '#e11d48',
   'Friend-zoned': '#f59e0b',
+  'Gone quiet': '#b8a9c9',
+  'Leaving it open': '#7fc8b0',
+  'On hold': '#e6c87a',
   'Separated': '#78716c',
   'Ended': '#d6d3d1',
   'Divorced': '#d6d3d1',
@@ -26919,6 +27228,33 @@ function CoachSteps({
     className: "text-xs text-red-700 mt-1"
   }, error));
 }
+function StatusCheck({
+  person,
+  onStatus
+}) {
+  const check = statusCheck(person);
+  if (!check || !onStatus) return null;
+  const pn = PN(person);
+  const still = check.kind === 'still';
+  const options = [...(still ? [['keep', 'Still ' + person.stage.toLowerCase()]] : [['keep', 'Still on — just quiet']]), ...QUIET_STAGES.filter(st => st !== person.stage).map(st => [st, st]), ['ghosted', 'Ghosted — it\'s over'], ['over', 'It\'s over']];
+  return /*#__PURE__*/React.createElement("div", {
+    className: "border border-amber-300 bg-amber-50 rounded-md p-3 mb-3",
+    "data-status-check": check.kind
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-stone-800 font-medium"
+  }, still ? 'Marked "' + person.stage + '" and no contact for ' + formatGap(check.days) + '. Still the case?' : 'No contact recorded for ' + formatGap(check.days) + '. Where does it stand?'), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-600 mt-0.5"
+  }, "Be honest — the timeline, Highlights and the coaches all go by it."), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-1.5 mt-2"
+  }, options.map(([k, label]) => /*#__PURE__*/React.createElement("button", {
+    key: k,
+    type: "button",
+    onClick: () => onStatus(k),
+    "data-status-choice": k,
+    title: STAGE_MEANING[k] || '',
+    className: `text-xs rounded-md px-2 py-1 ${k === 'ghosted' || k === 'over' ? 'border border-stone-400 text-stone-700' : 'bg-white border border-amber-300 text-amber-900'}`
+  }, label))));
+}
 function NextUpCard({
   person,
   onEditDate,
@@ -26928,7 +27264,8 @@ function NextUpCard({
   onRefresh,
   coachBusy,
   coachError,
-  onAddDate
+  onAddDate,
+  onStatus
 }) {
   const upcoming = (person.dates || []).filter(d => d.status === 'Upcoming' && d.date >= TODAY()).sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
   const unresolved = unresolvedDates(person);
@@ -26941,7 +27278,10 @@ function NextUpCard({
     "data-next-up": true
   }, /*#__PURE__*/React.createElement("h3", {
     className: "text-sm font-semibold text-stone-700 mb-2"
-  }, "Next up"), upcoming.map(d => /*#__PURE__*/React.createElement("div", {
+  }, "Next up"), /*#__PURE__*/React.createElement(StatusCheck, {
+    person: person,
+    onStatus: onStatus
+  }), upcoming.map(d => /*#__PURE__*/React.createElement("div", {
     key: d.id,
     className: "border border-emerald-200 bg-emerald-50 rounded-md p-2.5 mb-2",
     "data-next-date": true
@@ -28589,6 +28929,9 @@ const TL_COLOURS = {
   'Engaged': '#ec4899',
   'Married': '#ff1a1a',
   'Friend-zoned': '#ca8a04',
+  'Gone quiet': '#b8a9c9',
+  'Leaving it open': '#7fc8b0',
+  'On hold': '#e6c87a',
   'Separated': '#44403c',
   [TL_UNKNOWN]: '#f5f5f4'
 };
@@ -28601,6 +28944,9 @@ const STAGE_DEPTH = {
   'Talking Stage': 1,
   'Dating': 2,
   'Friend-zoned': 2.5,
+  'Gone quiet': 2.5,
+  'Leaving it open': 2.5,
+  'On hold': 2.5,
   'Relationship': 3,
   'Co-habiting': 4,
   'Engaged': 5,
@@ -29447,7 +29793,7 @@ function LifetimeTimeline({
 
 // ---------- Highlights ----------
 // Swipe through everyone, newest first: photo, name and age, where, when,
-// and a light line of five words or fewer — something to show a friend
+// and a light line, brief and never over 15 words — something to show a friend
 // without giving anything away. Worked out from the record each time, so it
 // moves on as chats and dates come in. A line set on her page overrides it.
 
@@ -29455,8 +29801,16 @@ function monthsBetweenDays(a, b) {
   if (!a || !b) return 0;
   return Math.max(0, Math.round((tlDay(b) - tlDay(a)) / 30.4));
 }
+
+// What Highlights shows: his own line, else the AI's line if it was written
+// from the record as it stands now, else the line worked out by rule.
 function highlightLine(person) {
   if (person.highlight && String(person.highlight).trim()) return String(person.highlight).trim();
+  const ai = person.highlightAI;
+  if (ai && ai.line && ai.basis === highlightBasis(person)) return ai.line;
+  return ruleHighlightLine(person);
+}
+function ruleHighlightLine(person) {
   const pn = PN(person);
   const stage = person.stage || 'New match';
   const hist = sortStageHistory(person.stageHistory || []);
@@ -29481,6 +29835,9 @@ function highlightLine(person) {
   if (stage === 'Divorced') return 'Married, then divorced';
   if (stage === 'Annulled') return 'Married, then annulled';
   if (stage === 'Friend-zoned') return dates ? plural(dates, 'date') + ', now friends' : 'Now just friends';
+  if (stage === 'Gone quiet') return dates ? plural(dates, 'date') + ', then it went quiet' : 'Went quiet before a date';
+  if (stage === 'Leaving it open') return dates ? plural(dates, 'date') + ', door left open' : 'Leaving the door open';
+  if (stage === 'On hold') return dates ? plural(dates, 'date') + ', on hold for now' : 'On hold for now';
   if (stage === 'Relationship') {
     const m = monthsBetweenDays(since('Relationship') || relStartDate(person), TODAY());
     return m >= 2 ? 'Together ' + m + ' months' : 'Newly together';
@@ -29511,6 +29868,87 @@ function highlightLine(person) {
 // friend looking at Highlights does not need it.
 function cleanLocation(loc) {
   return String(loc || '').replace(/\b(lives\s+)?(less than|under|about|around|approx\.?|~)?\s*(a|an|one|\d+(?:[.,]\d+)?)\s*(km|kms|kilomet(?:er|re)s?|mi|miles?|m)\b\.?(\s*(away|from you))?/gi, '').replace(/\b(nearby|close by|very close)\b/gi, '').replace(/\s*[·•|,\-–—]\s*(?=[·•|,\-–—]|$)/g, '').replace(/^\s*[·•|,\-–—]\s*/, '').replace(/\s{2,}/g, ' ').trim();
+}
+
+// ---------- Highlight lines from the AI ----------
+// The rules can count dates; they cannot read "no spark", "she moved to
+// Cork" or "we agreed to stay friends" out of his notes. The AI reads the
+// facts and his notes and writes the line, light and discreet. Each line is
+// kept with a fingerprint of what it was written from, so it is rewritten
+// when anything changes and never shown out of date.
+const HIGHLIGHT_PROMPT_VERSION = 'h1';
+const HIGHLIGHT_PROMPT = `You write the one-line captions for "Highlights": a man swipes through the people he has dated to show a friend. Each person gets ONE line saying, lightly, how it went or where it stands.
+
+Rules for every line:
+- Brief: aim for 3 to 8 words. Never more than 15.
+- Light, warm or wry — the way you would sum it up to a friend over a drink. Never bitter or mocking about her.
+- Discreet: nothing intimate or sexual, nothing about health, family troubles, money, work problems or anything she told him in confidence. No quotes, no other people's names, no places more precise than a town.
+- True to the record. Use his notes when they say something the facts do not ("no chemistry", "she moved away", "we stayed friends"), but do not invent anything.
+- The status is his word on where it stands: "Gone quiet", "Leaving it open" and "On hold" are not over; "Ended", "Divorced" and "Annulled" are. A live one should read as live.
+- Write about her in the third person or as a situation ("3 dates, then the spark faded"), never to her. Use the pronouns given.
+
+Return JSON only: {"lines": [{"id": "...", "line": "..."}]} with one entry for every person below.`;
+function highlightFacts(person) {
+  const pn = PN(person);
+  const hist = sortStageHistory(person.stageHistory || []);
+  const done = (person.dates || []).filter(d => d && d.status === 'Completed').sort((a, b) => a.date.localeCompare(b.date));
+  const cut = (t, n) => {
+    t = String(t || '').trim().replace(/\s+/g, ' ');
+    return t.length > n ? t.slice(0, n) + '…' : t;
+  };
+  const L = [];
+  L.push('Pronouns: ' + pn.she + '/' + pn.her);
+  L.push('Status: ' + (person.stage || 'New match') + (hist.length ? ' (stages: ' + hist.map(h => h.stage + ' ' + h.date).join(', ') + ')' : ''));
+  const start = relStartDate(person),
+    end = relEndDate(person);
+  if (start) L.push('Ran: ' + start + ' to ' + (end || 'now'));
+  const o = person.origin || {};
+  if (o.how) L.push('Met: ' + originChannel(o));
+  L.push('Dates that happened: ' + done.length + ((person.dates || []).some(d => d.status === 'Upcoming' && d.date >= TODAY()) ? ', another booked' : ''));
+  done.slice(-4).forEach(d => {
+    const r = [d.chemistry ? 'chemistry ' + d.chemistry + '/5' : '', d.connection ? 'connection ' + d.connection + '/5' : ''].filter(Boolean).join(', ');
+    if (r || d.notes) L.push('  Date ' + d.date + (r ? ' (' + r + ')' : '') + (d.notes ? ': ' + cut(d.notes, 220) : ''));
+  });
+  const days = person.conversationDays || [];
+  L.push('Chat days logged: ' + days.length + (days.length && !days.some(d => (d.points || []).some(p => p && p.from === 'she')) ? ' (she never replied)' : ''));
+  days.slice(-3).forEach(d => {
+    if (d.headline) L.push('  Chat ' + d.date + ': ' + cut(d.headline, 140));
+  });
+  const last = lastRealActivity(person);
+  if (last) L.push('Last contact: ' + last);
+  if (person.endReason) L.push('How it ended: ' + person.endReason);
+  if (person.endNotes) L.push('His notes on the ending: ' + cut(person.endNotes, 300));
+  if (person.notes) L.push('His notes: ' + cut(person.notes, 400));
+  if (person.myRead && person.myRead.notes) L.push('His notes on where he stands: ' + cut(person.myRead.notes, 300));
+  return L.join('\n');
+}
+function highlightBasis(person) {
+  const text = HIGHLIGHT_PROMPT_VERSION + '|' + highlightFacts(person);
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = (h * 33 ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+function needsHighlightAI(person) {
+  if (person.hideFromHighlights || person.highlight && String(person.highlight).trim()) return false;
+  return !(person.highlightAI && person.highlightAI.basis === highlightBasis(person));
+}
+
+// One call for up to 15 people. Lines longer than 15 words are cut back.
+async function generateHighlightLines(people) {
+  const out = {};
+  for (let i = 0; i < people.length; i += 15) {
+    const batch = people.slice(i, i + 15);
+    const text = batch.map(p => 'PERSON id=' + p.id + '\n' + highlightFacts(p)).join('\n\n') + '\n\n' + HIGHLIGHT_PROMPT;
+    const result = await callVision([{
+      type: 'text',
+      text
+    }], 900);
+    (result && Array.isArray(result.lines) ? result.lines : []).forEach(r => {
+      const line = String(r && r.line || '').trim().replace(/^["“]|["”]$/g, '').split(/\s+/).slice(0, 15).join(' ');
+      if (r && r.id && line) out[r.id] = line;
+    });
+  }
+  return out;
 }
 function highlightRange(person) {
   const start = relStartDate(person);
@@ -29549,9 +29987,20 @@ function highlightCards(people) {
 function HighlightsView({
   people,
   onClose,
-  onSaveLine
+  onSaveLine,
+  onRefreshLines
 }) {
   const cards = useMemo(() => highlightCards(people), [people]);
+  const [refreshing, setRefreshing] = useState(false);
+  // Lines out of step with the record are rewritten in the background; until
+  // then the rule-based line shows, so nothing out of date is ever on screen.
+  useEffect(() => {
+    if (!onRefreshLines || !Local.get('anthropic-api-key')) return;
+    const stale = (people || []).filter(needsHighlightAI);
+    if (!stale.length) return;
+    setRefreshing(true);
+    onRefreshLines(stale).finally(() => setRefreshing(false));
+  }, []);
   const [i, setI] = useState(0);
   // Changing a line here needs the phone's own unlock (or the app passcode),
   // so a friend holding the phone can look but not edit. Once checked, it
@@ -29652,7 +30101,7 @@ function HighlightsView({
       opacity: 0.7
     },
     "data-highlight-count": true
-  }, cards.length ? i + 1 + ' of ' + cards.length : ''), /*#__PURE__*/React.createElement("h3", {
+  }, cards.length ? i + 1 + ' of ' + cards.length : '', refreshing ? ' · updating lines…' : ''), /*#__PURE__*/React.createElement("h3", {
     className: "font-serif text-lg"
   }, "Highlights"), /*#__PURE__*/React.createElement("button", {
     type: "button",
@@ -29744,7 +30193,7 @@ function HighlightsView({
     }
   }, "Unlock")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("input", {
     value: editing.text,
-    maxLength: 40,
+    maxLength: 110,
     autoFocus: true,
     onChange: e => setEditing(x => ({
       ...x,
@@ -29761,7 +30210,7 @@ function HighlightsView({
     style: {
       opacity: 0.8
     }
-  }, "Five words or fewer. Clear it for the automatic line: “", c.autoLine, "”")), /*#__PURE__*/React.createElement("div", {
+  }, "Brief and light — up to 15 words. Clear it for the automatic line: “", c.autoLine, "”")), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-2"
   }, !editing.pending && /*#__PURE__*/React.createElement("button", {
     type: "button",

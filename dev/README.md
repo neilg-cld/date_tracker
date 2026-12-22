@@ -50,6 +50,7 @@ seeded structured textures — never flat fills or per-pixel noise).
 | `tests/statuses.test.js` | Co-habiting/engaged/married/separated/divorced/annulled, dated stage changes and history editing, timeline colours, inferred stage changes, met-in-person markers, label formats, sticky header |
 | `tests/highlights.test.js` | Highlights cards (order, fields, the light line, own line), backup folder, start date = match/met date (Annette case) |
 | `tests/stages.test.js` | Stages built by hand with dates, held between start and end; end dated by the end date; leave out of Highlights |
+| `tests/status-check.test.js` | Status check after quiet spells, unsettled statuses on the timeline, AI highlight lines from the record and notes (fingerprinted, 15-word cap, discreet) |
 
 Every important assertion has been checked by breaking the code it guards and
 confirming the test fails.
