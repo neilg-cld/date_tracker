@@ -55,6 +55,10 @@ const P=(id,name,start,extra={})=>({id,name,dateMet:day(start),stage:'New match'
   check(name()==='Annette, 34','swipe right: back to newer');
   check(/Sept? \d{4} – (Sept?|Oct|Nov|Dec|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug) \d{4}|\w+ \d{4} – \w+ \d{4}/.test(u.doc.querySelector('[data-highlight-range]').textContent),'active dates shown as months');
   check(u.doc.querySelector('[data-highlight-line]').textContent==='3 dates, then ghosted','her line');
+  const badge=u.doc.querySelector('[data-highlight-status]');
+  check(badge&&badge.textContent==='Ended'&&badge.style.color==='rgb(255, 255, 255)','status badge on the card: Ended, readable on dark grey');
+  const BS=u.w.eval('statusBadgeStyle');
+  check(BS('Married').background===u.w.eval('TL_COLOURS')['Married']&&BS('Talking Stage').color==='#1c1917'&&BS('Relationship').color==='#ffffff','badge takes the timeline colour; dark text on light colours, white on dark');
   await u.click(u.doc.querySelector('[aria-label="Close highlights"]'));await u.wait(100);
   check(!u.doc.querySelector('[data-highlights]'),'closes');
 
