@@ -12,11 +12,14 @@ const chat=(date)=>({date,headline:'Chat on '+date,highlights:[],condensed:'mode
 
   console.log('start');
   check(start({dateMet:day(-40)})===day(-40),'start is the match date');
-  check(start({dateMet:day(-40),conversationDays:[chat(day(-60)),chat(day(-10))]})===day(-60),'a chat older than the match date moves the start back');
+  check(start({dateMet:day(-40),conversationDays:[chat(day(-60)),chat(day(-10))]})===day(-40),'the match date is the start, whatever else is logged');
+  check(start({conversationDays:[chat(day(-60)),chat(day(-10))]})===day(-60),'no match date: the first thing logged');
   check(start({dateMet:day(-40),conversationDays:[chat(day(-10))],dates:[{date:day(-20),status:'Completed'}]})===day(-40),'later activity does not move it');
   const guessed=bf({id:'x',name:'x',dateMet:day(-40),relStart:'2020-01',relStartSource:'read'});
   check(guessed.relStart===''&&start(guessed)===day(-40),'a month the coaches guessed is dropped; the exact date wins');
-  check(start(bf({id:'y',name:'y',dateMet:day(-40),relStart:'2020-01'}))==='2020-01-01','a month he typed in an older version is kept as evidence of an earlier start');
+  const annette=bf({id:'y',name:'Annette',dateMet:'2026-09-04',relStart:'2026-09',relStartSource:'manual'});
+  check(start(annette)==='2026-09-04'&&annette.relStart==='','Annette: matched 4 Sep, an old typed month said 1 Sep — now 4 Sep, and the month is cleared');
+  check(start(bf({id:'z',name:'z',relStart:'2020-01'}))==='2020-01-01','no match date at all: a typed month still counts');
 
   console.log('end');
   const live={stage:'Dating',dateMet:day(-90),conversationDays:[chat(day(-3))]};
