@@ -25,7 +25,7 @@ const person=()=>({id:'p1',name:'Test Contact',stage:'Dating',dateMet:day(-24),
   const u=boot([person()]);await u.wait(400);
   await u.click(u.byText('button',/Test Contact/));await u.wait(300);
   const order=[...u.root().querySelectorAll('h2,h3,[data-fold] > button > span:first-child')].map(h=>h.textContent.trim());
-  check(JSON.stringify(order)===JSON.stringify(['Test Contact','Next up','Timeline',"Coach's read",'Ask the coaches','Your side','Relationship timeline','Profile','Photos']),
+  check(JSON.stringify(order)===JSON.stringify(['Test Contact','Next up','Timeline',"Coach's read",'Ask the coaches','Your side','Relationship stages','Profile','Photos']),
     'section order: Next up, Timeline, Coach\'s read, Ask, Your side, stages, Profile, Photos — got '+order.join(' > '));
   check(!/Date history/.test(u.root().textContent),'the separate Date history list is gone');
 

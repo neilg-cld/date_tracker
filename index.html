@@ -6272,12 +6272,20 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.6.0';
+const APP_VERSION = '4.7.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.7.0', date: '2026-12-22', changes: [
+      ['added', 'Build the stages yourself, each with its date: on her page, Relationship stages → Build stages (or Edit stages). Add, move or remove any stage. Once you have, the timeline follows your stages exactly and stops filling gaps from chats and dates'],
+      ['changed', 'Stages must sit inside the relationship: on or after the start (the match or met date), and on or before the end date once it is over, or today while it is live. A date outside is flagged and cannot be saved'],
+      ['changed', 'How it ended (Ended, Divorced, Annulled) is set under Edit and dated by the end date; it closes the list of stages'],
+      ['added', 'Leave out of Highlights: a switch on the edit screen for anyone you would rather not show'],
+    ],
+  },
   {
     version: '4.6.0', date: '2026-12-22', changes: [
       ['added', 'Highlights, from Insights: swipe through everyone, newest first — photo, name and age, where, the months it ran, and a light line of five words or fewer ("3 dates, then ghosted", "No reply to opener", "Together 7 months"). Nothing else is shown, so it is safe to hand a friend. The line updates itself as chats and dates come in; set your own under Edit'],
@@ -7876,7 +7884,9 @@ function RelationshipTracker() {
       return;
     } else {
       await persist(people.map(p => p.id === personEditId
-        ? { ...p, ...withSource, stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, withSource.stage, stageSince || TODAY())) }
+        ? { ...p, ...withSource, stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, withSource.stage,
+            // How it ended is dated by the end date; any other stage by "Since".
+            isEndStage(withSource.stage) ? (withSource.endDate || stageSince || TODAY()) : (stageSince || TODAY()))) }
         : p));
     }
     cancelPersonForm();
@@ -8681,11 +8691,10 @@ function RelationshipTracker() {
             onEdit={() => setShowMyRead(true)}
           />
 
-          <RelationshipTimeline person={selected} onSave={async (history) => {
+          <RelationshipTimeline person={selected} onSave={async (history, opts) => {
             const list = sortStageHistory(history);
-            const last = list[list.length - 1];
             await persist(peopleRef.current.map(p => p.id === selected.id
-              ? { ...p, stageHistory: list, stage: last ? last.stage : p.stage }
+              ? { ...p, stageHistory: list, stage: (opts && opts.stage) || p.stage, stagesManual: true }
               : p));
           }} />
 
@@ -9451,13 +9460,20 @@ function PersonFormModal({ form, setForm, isNew, onCancel, onSave, knownChannels
           {STAGES.map(s => <option key={s} value={s}>{s}</option>)}
         </select>
       </Field>
+        <label className="flex items-center justify-between gap-3 border border-stone-200 rounded-md px-3 py-2" data-hide-highlights>
+          <span>
+            <span className="block text-sm text-stone-800">Leave out of Highlights</span>
+            <span className="block text-[11px] text-stone-500">{pn.She} will not appear when you swipe through them.</span>
+          </span>
+          <input type="checkbox" checked={!!form.hideFromHighlights} onChange={e => setForm(f => ({ ...f, hideFromHighlights: e.target.checked }))} className="w-4 h-4" />
+        </label>
         <Field label="Highlight line (optional)" hint={'Five words or fewer, kept light. Blank uses the automatic one: "' + highlightLine({ ...form, highlight: '' }) + '"'}>
           <input value={form.highlight || ''} maxLength={40} onChange={e => setForm(f => ({ ...f, highlight: e.target.value }))} data-highlight-input
             className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
         </Field>
-        {form.stageWas && form.stage !== form.stageWas && (
+        {form.stageWas && form.stage !== form.stageWas && !isEndStage(form.stage) && (
           <Field label={'Since'} hint={'When it became ' + form.stage + '. Today unless you say otherwise — set the real date for something in the past.'}>
-            <input type="date" value={form.stageSince || ''} max={TODAY()} onChange={e => setForm(f => ({ ...f, stageSince: e.target.value }))} data-stage-since
+            <input type="date" value={form.stageSince || ''} min={relStartDate(form) || undefined} max={TODAY()} onChange={e => setForm(f => ({ ...f, stageSince: e.target.value }))} data-stage-since
               className="w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900" />
           </Field>
         )}
@@ -10318,75 +10334,127 @@ function StageStatsPanel({ people, onSelectStage, selected }) {
 // A compact record of how a person's stage has moved over time — when it
 // changed, and how long each stage lasted. Built entirely from stageHistory,
 // which every stage transition (manual or automatic) appends to.
+// The stages as he defines them, each with its date. They live between the
+// start (the match/met date) and, once over, the end date: a stage outside
+// that span is refused. How it ended is set under Edit and closes the list.
+// Once he has built the stages himself, the timeline stops filling gaps from
+// chats and dates.
+function stageRowProblem(date, start, end) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) return 'Needs a date';
+  if (start && date < start) return 'Before it started (' + formatShortDate(start) + ')';
+  if (end && date > end) return 'After it ended (' + formatShortDate(end) + ')';
+  if (!end && date > TODAY()) return 'In the future';
+  return '';
+}
+
 function RelationshipTimeline({ person, onSave }) {
-  const history = person.stageHistory || [];
+  const history = sortStageHistory(person.stageHistory || []);
   const [open, setOpen] = useState(history.length <= 4);
-  const [draft, setDraft] = useState(null);     // editing: a copy of the history
+  const [draft, setDraft] = useState(null);     // building: the live stages, each with a date
   const [addStage, setAddStage] = useState('Dating');
   const [addDate, setAddDate] = useState('');
-  if (!history.length) return null;
+  const start = relStartDate(person);
+  const closed = isClosedRecord(person);
+  const end = closed ? relEndDate(person) : '';
   const inputCls = "border border-stone-300 rounded-md px-2 py-1 text-xs bg-white";
+  const liveStages = STAGES.filter(st => !isEndStage(st));
+  const bounds = (
+    <p className="text-xs text-stone-500 mb-3" data-stage-bounds>
+      {start ? 'Started ' + formatShortDate(start) : 'No start date — set the match or met date under Edit'}
+      {closed ? (end ? ' · ' + (isEndStage(person.stage) ? person.stage : 'Ended') + ' ' + formatShortDate(end) : '') : ' · still going'}.
+      {' '}Every stage has to fall {closed ? 'between these dates' : 'between the start and today'}.
+    </p>
+  );
+
   if (draft) {
-    const sorted = sortStageHistory(draft);
+    const rows = draft.map(h => ({ ...h, problem: stageRowProblem(h.date, start, end) }));
+    const bad = rows.some(r => r.problem) || !rows.length;
+    const addProblem = addDate ? stageRowProblem(addDate, start, end) : '';
+    const save = async () => {
+      const live = sortStageHistory(rows.map(({ problem, ...h }) => h))
+        .filter((h, k, arr) => k === 0 || arr[k - 1].stage !== h.stage);   // the same stage twice in a row is one stage
+      const list = closed && isEndStage(person.stage) && end ? [...live, { stage: person.stage, date: end }] : live;
+      await onSave(list, { stage: closed ? person.stage : live[live.length - 1].stage });
+      setDraft(null);
+    };
     return (
       <div className="bg-white border border-stone-200 rounded-lg p-4 mb-4" data-stage-history-edit>
-        <h3 className="text-sm font-semibold text-stone-700 mb-1">Relationship timeline</h3>
-        <p className="text-xs text-stone-500 mb-3">Set the real date of each change. The last one is the current stage.</p>
+        <h3 className="text-sm font-semibold text-stone-700 mb-1">Relationship stages</h3>
+        {bounds}
         <div className="space-y-2">
-          {draft.map((h, i) => (
-            <div key={i} className="flex items-center gap-2" data-stage-row={h.stage}>
-              <select value={h.stage} onChange={e => setDraft(d => d.map((x, k) => k === i ? { ...x, stage: e.target.value } : x))} className={inputCls + ' flex-1 min-w-0'} aria-label="Stage">
-                {STAGES.map(st => <option key={st} value={st}>{st}</option>)}
-              </select>
-              <input type="date" value={h.date} max={TODAY()} onChange={e => setDraft(d => d.map((x, k) => k === i ? { ...x, date: e.target.value } : x))} className={inputCls} aria-label={'Date of ' + h.stage} />
-              <button type="button" onClick={() => setDraft(d => d.filter((x, k) => k !== i))} disabled={draft.length <= 1}
-                aria-label={'Remove ' + h.stage} className="p-1 text-stone-400 hover:text-red-700 disabled:opacity-40"><X className="w-4 h-4" /></button>
+          {rows.map((h, i) => (
+            <div key={i} data-stage-row={h.stage}>
+              <div className="flex items-center gap-2">
+                <select value={h.stage} onChange={e => setDraft(d => d.map((x, k) => k === i ? { ...x, stage: e.target.value } : x))} className={inputCls + ' flex-1 min-w-0'} aria-label="Stage">
+                  {liveStages.map(st => <option key={st} value={st}>{st}</option>)}
+                </select>
+                <input type="date" value={h.date || ''} min={start || undefined} max={end || TODAY()}
+                  onChange={e => setDraft(d => d.map((x, k) => k === i ? { ...x, date: e.target.value } : x))} className={inputCls} aria-label={'Date of ' + h.stage} />
+                <button type="button" onClick={() => setDraft(d => d.filter((x, k) => k !== i))}
+                  aria-label={'Remove ' + h.stage} className="p-1 text-stone-400 hover:text-red-700"><X className="w-4 h-4" /></button>
+              </div>
+              {h.problem && <p className="text-[11px] text-red-700 mt-0.5" data-stage-problem>{h.problem}</p>}
             </div>
           ))}
+          {!rows.length && <p className="text-xs text-stone-500">No stages yet. Add the first below.</p>}
+          {closed && isEndStage(person.stage) && end && (
+            <div className="flex items-center gap-2 text-xs text-stone-500" data-stage-end-row>
+              <span className="flex-1">{person.stage}</span><span>{formatShortDate(end)}</span>
+              <span className="text-stone-400">(set under Edit)</span>
+            </div>
+          )}
         </div>
-        <div className="flex items-center gap-2 mt-3 pt-3 border-t border-stone-100" data-stage-add>
-          <select value={addStage} onChange={e => setAddStage(e.target.value)} className={inputCls + ' flex-1 min-w-0'} aria-label="Stage to add">
-            {STAGES.map(st => <option key={st} value={st}>{st}</option>)}
-          </select>
-          <input type="date" value={addDate} max={TODAY()} onChange={e => setAddDate(e.target.value)} className={inputCls} aria-label="Date to add" />
-          <button type="button" disabled={!addDate} onClick={() => { setDraft(d => [...d, { stage: addStage, date: addDate }]); setAddDate(''); }}
-            className="text-xs font-medium border border-stone-300 rounded-md px-2 py-1 disabled:opacity-40">Add</button>
+        <div className="mt-3 pt-3 border-t border-stone-100" data-stage-add>
+          <div className="flex items-center gap-2">
+            <select value={addStage} onChange={e => setAddStage(e.target.value)} className={inputCls + ' flex-1 min-w-0'} aria-label="Stage to add">
+              {liveStages.map(st => <option key={st} value={st}>{st}</option>)}
+            </select>
+            <input type="date" value={addDate} min={start || undefined} max={end || TODAY()} onChange={e => setAddDate(e.target.value)} className={inputCls} aria-label="Date to add" />
+            <button type="button" disabled={!addDate || !!addProblem} onClick={() => { setDraft(d => [...d, { stage: addStage, date: addDate }]); setAddDate(''); }}
+              className="text-xs font-medium border border-stone-300 rounded-md px-2 py-1 disabled:opacity-40">Add</button>
+          </div>
+          {addProblem && <p className="text-[11px] text-red-700 mt-0.5">{addProblem}</p>}
         </div>
         <div className="flex justify-end gap-2 mt-3">
           <button type="button" onClick={() => setDraft(null)} className="text-sm border border-stone-300 rounded-md px-3 py-1">Cancel</button>
-          <button type="button" onClick={async () => { await onSave(sorted); setDraft(null); }} disabled={!sorted.length}
-            className="text-sm font-medium bg-stone-900 text-white rounded-md px-3 py-1">Save</button>
+          <button type="button" onClick={save} disabled={bad} data-stage-save
+            className="text-sm font-medium bg-stone-900 text-white rounded-md px-3 py-1 disabled:opacity-40">Save</button>
         </div>
       </div>
     );
   }
 
+  const startBuilding = () => setDraft(history.filter(h => !isEndStage(h.stage)).map(h => ({ ...h })));
   return (
     <div className="bg-white border border-stone-200 rounded-lg p-4 mb-4">
-      <button onClick={() => setOpen(o => !o)} className="w-full flex items-center justify-between">
-        <h3 className="text-sm font-semibold text-stone-700">Relationship timeline</h3>
-        <span className="text-xs text-stone-400">{history.length} stage{history.length === 1 ? '' : 's'} · {open ? 'Hide' : 'Show'}</span>
-      </button>
-      {onSave && open && (
-        <button type="button" onClick={() => setDraft(history.map(h => ({ ...h })))} data-edit-stage-history
-          className="mt-2 text-xs underline text-stone-600">Edit dates</button>
-      )}
-      {open && (
+      <div className="flex items-center justify-between gap-2">
+        <button type="button" onClick={() => setOpen(o => !o)} className="flex-1 flex items-center justify-between text-left">
+          <h3 className="text-sm font-semibold text-stone-700">Relationship stages</h3>
+          {history.length > 0 && <span className="text-xs text-stone-400">{history.length} stage{history.length === 1 ? '' : 's'} · {open ? 'Hide' : 'Show'}</span>}
+        </button>
+        {onSave && (
+          <button type="button" onClick={startBuilding} data-edit-stage-history
+            className="text-xs font-medium border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0">{history.length ? 'Edit stages' : 'Build stages'}</button>
+        )}
+      </div>
+      {!history.length && <p className="text-xs text-stone-500 mt-2">No stages recorded. Build them with their dates to get an accurate timeline.</p>}
+      {open && history.length > 0 && (
         <div className="mt-3 space-y-3">
           {history.map((h, i) => {
             const next = history[i + 1];
-            const endLabel = next ? formatDayLabel(next.date) : 'now';
-            const spanDays = daysBetween(h.date, next ? next.date : TODAY());
+            const isEnd = isEndStage(h.stage);
+            const endLabel = next ? formatDayLabel(next.date) : (closed ? '' : 'now');
+            const spanDays = isEnd ? 0 : daysBetween(h.date, next ? next.date : (end || TODAY()));
             const isCurrent = !next;
             return (
               <div key={i} className="flex items-start gap-2.5">
                 <span className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${isCurrent ? 'bg-stone-900' : 'bg-stone-300'}`} />
                 <div className="min-w-0">
                   <div className={`text-sm font-medium ${isCurrent ? 'text-stone-900' : 'text-stone-700'}`}>
-                    {h.stage}{isCurrent ? ' — now' : ''}
+                    {h.stage}{isCurrent && !closed ? ' — now' : ''}
                   </div>
                   <div className="text-xs text-stone-500">
-                    {formatDayLabel(h.date)} – {endLabel}
+                    {formatDayLabel(h.date)}{endLabel ? ' – ' + endLabel : ''}
                     {spanDays > 0 && <span className="text-stone-400"> · {formatGap(spanDays)}</span>}
                   </div>
                 </div>
@@ -12858,7 +12926,8 @@ function timelineRow(person) {
   const hist = (person.stageHistory || [])
     .filter(h => h && h.stage && /^\d{4}-\d{2}-\d{2}$/.test(String(h.date || '')))
     .slice().sort((a, b) => a.date.localeCompare(b.date));
-  const events = [...hist, ...inferredStageEvents(person, hist)].sort((a, b) => a.date.localeCompare(b.date));
+  // Built by hand: his stages exactly. Otherwise gaps are filled from the first chat and first date.
+  const events = (person.stagesManual ? [...hist] : [...hist, ...inferredStageEvents(person, hist)]).sort((a, b) => a.date.localeCompare(b.date));
   let live = events.filter(h => !isEndStage(h.stage));
   // Before the first change on record she was a new match, or someone you had crossed paths with.
   if (live.length && live[0].date > start && (STAGE_DEPTH[live[0].stage] || 0) > 0) {
@@ -13365,7 +13434,7 @@ function highlightRange(person) {
 
 // Newest first, by when it started. Anyone with no date at all goes last.
 function highlightCards(people) {
-  return (people || []).map(p => {
+  return (people || []).filter(p => !p.hideFromHighlights).map(p => {
     const photo = (p.photos || []).find(ph => ph.id === p.profilePhotoId) || (p.photos || [])[0] || null;
     const prof = p.profile || {};
     return {
@@ -14454,7 +14523,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-22 16:33 GMT';
+const BUILD_STAMP = '2026-12-22 16:43 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -21015,12 +21084,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.6.0';
+const APP_VERSION = '4.7.0';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.7.0',
+  date: '2026-12-22',
+  changes: [['added', 'Build the stages yourself, each with its date: on her page, Relationship stages → Build stages (or Edit stages). Add, move or remove any stage. Once you have, the timeline follows your stages exactly and stops filling gaps from chats and dates'], ['changed', 'Stages must sit inside the relationship: on or after the start (the match or met date), and on or before the end date once it is over, or today while it is live. A date outside is flagged and cannot be saved'], ['changed', 'How it ended (Ended, Divorced, Annulled) is set under Edit and dated by the end date; it closes the list of stages'], ['added', 'Leave out of Highlights: a switch on the edit screen for anyone you would rather not show']]
+}, {
   version: '4.6.0',
   date: '2026-12-22',
   changes: [['added', 'Highlights, from Insights: swipe through everyone, newest first — photo, name and age, where, the months it ran, and a light line of five words or fewer ("3 dates, then ghosted", "No reply to opener", "Together 7 months"). Nothing else is shown, so it is safe to hand a friend. The line updates itself as chats and dates come in; set your own under Edit'], ['added', 'A backup folder: Settings → Backup & transfer → Set a backup folder. Each backup then saves there, dated, so earlier ones are kept. Browsers without folder support still ask each time'], ['fixed', 'A relationship now starts on the day you matched or first met — the date on her card. A start month typed into an older version could show it starting on the 1st of that month (Annette: 4 Sep showed as 1 Sep). Those months are cleared from every record that has the real date, and the corrected records are saved']]
@@ -22512,7 +22585,9 @@ function RelationshipTracker() {
       await persist(people.map(p => p.id === personEditId ? {
         ...p,
         ...withSource,
-        stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, withSource.stage, stageSince || TODAY()))
+        stageHistory: sortStageHistory(appendStageHistory(p.stageHistory, withSource.stage,
+        // How it ended is dated by the end date; any other stage by "Since".
+        isEndStage(withSource.stage) ? withSource.endDate || stageSince || TODAY() : stageSince || TODAY()))
       } : p));
     }
     cancelPersonForm();
@@ -23342,13 +23417,13 @@ function RelationshipTracker() {
       onEdit: () => setShowMyRead(true)
     }), /*#__PURE__*/React.createElement(RelationshipTimeline, {
       person: selected,
-      onSave: async history => {
+      onSave: async (history, opts) => {
         const list = sortStageHistory(history);
-        const last = list[list.length - 1];
         await persist(peopleRef.current.map(p => p.id === selected.id ? {
           ...p,
           stageHistory: list,
-          stage: last ? last.stage : p.stage
+          stage: opts && opts.stage || p.stage,
+          stagesManual: true
         } : p));
       }
     }), /*#__PURE__*/React.createElement(Fold, {
@@ -24256,7 +24331,22 @@ function PersonFormModal({
   }, STAGES.map(s => /*#__PURE__*/React.createElement("option", {
     key: s,
     value: s
-  }, s)))), /*#__PURE__*/React.createElement(Field, {
+  }, s)))), /*#__PURE__*/React.createElement("label", {
+    className: "flex items-center justify-between gap-3 border border-stone-200 rounded-md px-3 py-2",
+    "data-hide-highlights": true
+  }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
+    className: "block text-sm text-stone-800"
+  }, "Leave out of Highlights"), /*#__PURE__*/React.createElement("span", {
+    className: "block text-[11px] text-stone-500"
+  }, pn.She, " will not appear when you swipe through them.")), /*#__PURE__*/React.createElement("input", {
+    type: "checkbox",
+    checked: !!form.hideFromHighlights,
+    onChange: e => setForm(f => ({
+      ...f,
+      hideFromHighlights: e.target.checked
+    })),
+    className: "w-4 h-4"
+  })), /*#__PURE__*/React.createElement(Field, {
     label: "Highlight line (optional)",
     hint: 'Five words or fewer, kept light. Blank uses the automatic one: "' + highlightLine({
       ...form,
@@ -24271,12 +24361,13 @@ function PersonFormModal({
     })),
     "data-highlight-input": true,
     className: "w-full border border-stone-300 rounded-md px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-900"
-  })), form.stageWas && form.stage !== form.stageWas && /*#__PURE__*/React.createElement(Field, {
+  })), form.stageWas && form.stage !== form.stageWas && !isEndStage(form.stage) && /*#__PURE__*/React.createElement(Field, {
     label: 'Since',
     hint: 'When it became ' + form.stage + '. Today unless you say otherwise — set the real date for something in the past.'
   }, /*#__PURE__*/React.createElement("input", {
     type: "date",
     value: form.stageSince || '',
+    min: relStartDate(form) || undefined,
     max: TODAY(),
     onChange: e => setForm(f => ({
       ...f,
@@ -25379,32 +25470,69 @@ function StageStatsPanel({
 // A compact record of how a person's stage has moved over time — when it
 // changed, and how long each stage lasted. Built entirely from stageHistory,
 // which every stage transition (manual or automatic) appends to.
+// The stages as he defines them, each with its date. They live between the
+// start (the match/met date) and, once over, the end date: a stage outside
+// that span is refused. How it ended is set under Edit and closes the list.
+// Once he has built the stages himself, the timeline stops filling gaps from
+// chats and dates.
+function stageRowProblem(date, start, end) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) return 'Needs a date';
+  if (start && date < start) return 'Before it started (' + formatShortDate(start) + ')';
+  if (end && date > end) return 'After it ended (' + formatShortDate(end) + ')';
+  if (!end && date > TODAY()) return 'In the future';
+  return '';
+}
 function RelationshipTimeline({
   person,
   onSave
 }) {
-  const history = person.stageHistory || [];
+  const history = sortStageHistory(person.stageHistory || []);
   const [open, setOpen] = useState(history.length <= 4);
-  const [draft, setDraft] = useState(null); // editing: a copy of the history
+  const [draft, setDraft] = useState(null); // building: the live stages, each with a date
   const [addStage, setAddStage] = useState('Dating');
   const [addDate, setAddDate] = useState('');
-  if (!history.length) return null;
+  const start = relStartDate(person);
+  const closed = isClosedRecord(person);
+  const end = closed ? relEndDate(person) : '';
   const inputCls = "border border-stone-300 rounded-md px-2 py-1 text-xs bg-white";
+  const liveStages = STAGES.filter(st => !isEndStage(st));
+  const bounds = /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-500 mb-3",
+    "data-stage-bounds": true
+  }, start ? 'Started ' + formatShortDate(start) : 'No start date — set the match or met date under Edit', closed ? end ? ' · ' + (isEndStage(person.stage) ? person.stage : 'Ended') + ' ' + formatShortDate(end) : '' : ' · still going', ".", ' ', "Every stage has to fall ", closed ? 'between these dates' : 'between the start and today', ".");
   if (draft) {
-    const sorted = sortStageHistory(draft);
+    const rows = draft.map(h => ({
+      ...h,
+      problem: stageRowProblem(h.date, start, end)
+    }));
+    const bad = rows.some(r => r.problem) || !rows.length;
+    const addProblem = addDate ? stageRowProblem(addDate, start, end) : '';
+    const save = async () => {
+      const live = sortStageHistory(rows.map(({
+        problem,
+        ...h
+      }) => h)).filter((h, k, arr) => k === 0 || arr[k - 1].stage !== h.stage); // the same stage twice in a row is one stage
+      const list = closed && isEndStage(person.stage) && end ? [...live, {
+        stage: person.stage,
+        date: end
+      }] : live;
+      await onSave(list, {
+        stage: closed ? person.stage : live[live.length - 1].stage
+      });
+      setDraft(null);
+    };
     return /*#__PURE__*/React.createElement("div", {
       className: "bg-white border border-stone-200 rounded-lg p-4 mb-4",
       "data-stage-history-edit": true
     }, /*#__PURE__*/React.createElement("h3", {
       className: "text-sm font-semibold text-stone-700 mb-1"
-    }, "Relationship timeline"), /*#__PURE__*/React.createElement("p", {
-      className: "text-xs text-stone-500 mb-3"
-    }, "Set the real date of each change. The last one is the current stage."), /*#__PURE__*/React.createElement("div", {
+    }, "Relationship stages"), bounds, /*#__PURE__*/React.createElement("div", {
       className: "space-y-2"
-    }, draft.map((h, i) => /*#__PURE__*/React.createElement("div", {
+    }, rows.map((h, i) => /*#__PURE__*/React.createElement("div", {
       key: i,
-      className: "flex items-center gap-2",
       "data-stage-row": h.stage
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "flex items-center gap-2"
     }, /*#__PURE__*/React.createElement("select", {
       value: h.stage,
       onChange: e => setDraft(d => d.map((x, k) => k === i ? {
@@ -25413,13 +25541,14 @@ function RelationshipTimeline({
       } : x)),
       className: inputCls + ' flex-1 min-w-0',
       "aria-label": "Stage"
-    }, STAGES.map(st => /*#__PURE__*/React.createElement("option", {
+    }, liveStages.map(st => /*#__PURE__*/React.createElement("option", {
       key: st,
       value: st
     }, st))), /*#__PURE__*/React.createElement("input", {
       type: "date",
-      value: h.date,
-      max: TODAY(),
+      value: h.date || '',
+      min: start || undefined,
+      max: end || TODAY(),
       onChange: e => setDraft(d => d.map((x, k) => k === i ? {
         ...x,
         date: e.target.value
@@ -25429,32 +25558,46 @@ function RelationshipTimeline({
     }), /*#__PURE__*/React.createElement("button", {
       type: "button",
       onClick: () => setDraft(d => d.filter((x, k) => k !== i)),
-      disabled: draft.length <= 1,
       "aria-label": 'Remove ' + h.stage,
-      className: "p-1 text-stone-400 hover:text-red-700 disabled:opacity-40"
+      className: "p-1 text-stone-400 hover:text-red-700"
     }, /*#__PURE__*/React.createElement(X, {
       className: "w-4 h-4"
-    }))))), /*#__PURE__*/React.createElement("div", {
-      className: "flex items-center gap-2 mt-3 pt-3 border-t border-stone-100",
+    }))), h.problem && /*#__PURE__*/React.createElement("p", {
+      className: "text-[11px] text-red-700 mt-0.5",
+      "data-stage-problem": true
+    }, h.problem))), !rows.length && /*#__PURE__*/React.createElement("p", {
+      className: "text-xs text-stone-500"
+    }, "No stages yet. Add the first below."), closed && isEndStage(person.stage) && end && /*#__PURE__*/React.createElement("div", {
+      className: "flex items-center gap-2 text-xs text-stone-500",
+      "data-stage-end-row": true
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "flex-1"
+    }, person.stage), /*#__PURE__*/React.createElement("span", null, formatShortDate(end)), /*#__PURE__*/React.createElement("span", {
+      className: "text-stone-400"
+    }, "(set under Edit)"))), /*#__PURE__*/React.createElement("div", {
+      className: "mt-3 pt-3 border-t border-stone-100",
       "data-stage-add": true
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "flex items-center gap-2"
     }, /*#__PURE__*/React.createElement("select", {
       value: addStage,
       onChange: e => setAddStage(e.target.value),
       className: inputCls + ' flex-1 min-w-0',
       "aria-label": "Stage to add"
-    }, STAGES.map(st => /*#__PURE__*/React.createElement("option", {
+    }, liveStages.map(st => /*#__PURE__*/React.createElement("option", {
       key: st,
       value: st
     }, st))), /*#__PURE__*/React.createElement("input", {
       type: "date",
       value: addDate,
-      max: TODAY(),
+      min: start || undefined,
+      max: end || TODAY(),
       onChange: e => setAddDate(e.target.value),
       className: inputCls,
       "aria-label": "Date to add"
     }), /*#__PURE__*/React.createElement("button", {
       type: "button",
-      disabled: !addDate,
+      disabled: !addDate || !!addProblem,
       onClick: () => {
         setDraft(d => [...d, {
           stage: addStage,
@@ -25463,7 +25606,9 @@ function RelationshipTimeline({
         setAddDate('');
       },
       className: "text-xs font-medium border border-stone-300 rounded-md px-2 py-1 disabled:opacity-40"
-    }, "Add")), /*#__PURE__*/React.createElement("div", {
+    }, "Add")), addProblem && /*#__PURE__*/React.createElement("p", {
+      className: "text-[11px] text-red-700 mt-0.5"
+    }, addProblem)), /*#__PURE__*/React.createElement("div", {
       className: "flex justify-end gap-2 mt-3"
     }, /*#__PURE__*/React.createElement("button", {
       type: "button",
@@ -25471,36 +25616,41 @@ function RelationshipTimeline({
       className: "text-sm border border-stone-300 rounded-md px-3 py-1"
     }, "Cancel"), /*#__PURE__*/React.createElement("button", {
       type: "button",
-      onClick: async () => {
-        await onSave(sorted);
-        setDraft(null);
-      },
-      disabled: !sorted.length,
-      className: "text-sm font-medium bg-stone-900 text-white rounded-md px-3 py-1"
+      onClick: save,
+      disabled: bad,
+      "data-stage-save": true,
+      className: "text-sm font-medium bg-stone-900 text-white rounded-md px-3 py-1 disabled:opacity-40"
     }, "Save")));
   }
+  const startBuilding = () => setDraft(history.filter(h => !isEndStage(h.stage)).map(h => ({
+    ...h
+  })));
   return /*#__PURE__*/React.createElement("div", {
     className: "bg-white border border-stone-200 rounded-lg p-4 mb-4"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
   }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
     onClick: () => setOpen(o => !o),
-    className: "w-full flex items-center justify-between"
+    className: "flex-1 flex items-center justify-between text-left"
   }, /*#__PURE__*/React.createElement("h3", {
     className: "text-sm font-semibold text-stone-700"
-  }, "Relationship timeline"), /*#__PURE__*/React.createElement("span", {
+  }, "Relationship stages"), history.length > 0 && /*#__PURE__*/React.createElement("span", {
     className: "text-xs text-stone-400"
-  }, history.length, " stage", history.length === 1 ? '' : 's', " · ", open ? 'Hide' : 'Show')), onSave && open && /*#__PURE__*/React.createElement("button", {
+  }, history.length, " stage", history.length === 1 ? '' : 's', " · ", open ? 'Hide' : 'Show')), onSave && /*#__PURE__*/React.createElement("button", {
     type: "button",
-    onClick: () => setDraft(history.map(h => ({
-      ...h
-    }))),
+    onClick: startBuilding,
     "data-edit-stage-history": true,
-    className: "mt-2 text-xs underline text-stone-600"
-  }, "Edit dates"), open && /*#__PURE__*/React.createElement("div", {
+    className: "text-xs font-medium border border-stone-300 rounded-md px-2 py-1 hover:bg-stone-100 shrink-0"
+  }, history.length ? 'Edit stages' : 'Build stages')), !history.length && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-stone-500 mt-2"
+  }, "No stages recorded. Build them with their dates to get an accurate timeline."), open && history.length > 0 && /*#__PURE__*/React.createElement("div", {
     className: "mt-3 space-y-3"
   }, history.map((h, i) => {
     const next = history[i + 1];
-    const endLabel = next ? formatDayLabel(next.date) : 'now';
-    const spanDays = daysBetween(h.date, next ? next.date : TODAY());
+    const isEnd = isEndStage(h.stage);
+    const endLabel = next ? formatDayLabel(next.date) : closed ? '' : 'now';
+    const spanDays = isEnd ? 0 : daysBetween(h.date, next ? next.date : end || TODAY());
     const isCurrent = !next;
     return /*#__PURE__*/React.createElement("div", {
       key: i,
@@ -25511,9 +25661,9 @@ function RelationshipTimeline({
       className: "min-w-0"
     }, /*#__PURE__*/React.createElement("div", {
       className: `text-sm font-medium ${isCurrent ? 'text-stone-900' : 'text-stone-700'}`
-    }, h.stage, isCurrent ? ' — now' : ''), /*#__PURE__*/React.createElement("div", {
+    }, h.stage, isCurrent && !closed ? ' — now' : ''), /*#__PURE__*/React.createElement("div", {
       className: "text-xs text-stone-500"
-    }, formatDayLabel(h.date), " – ", endLabel, spanDays > 0 && /*#__PURE__*/React.createElement("span", {
+    }, formatDayLabel(h.date), endLabel ? ' – ' + endLabel : '', spanDays > 0 && /*#__PURE__*/React.createElement("span", {
       className: "text-stone-400"
     }, " · ", formatGap(spanDays)))));
   })));
@@ -28431,7 +28581,8 @@ function timelineRow(person) {
   let end = closed && relEndDate(person) || TODAY();
   if (end < start) end = start;
   const hist = (person.stageHistory || []).filter(h => h && h.stage && /^\d{4}-\d{2}-\d{2}$/.test(String(h.date || ''))).slice().sort((a, b) => a.date.localeCompare(b.date));
-  const events = [...hist, ...inferredStageEvents(person, hist)].sort((a, b) => a.date.localeCompare(b.date));
+  // Built by hand: his stages exactly. Otherwise gaps are filled from the first chat and first date.
+  const events = (person.stagesManual ? [...hist] : [...hist, ...inferredStageEvents(person, hist)]).sort((a, b) => a.date.localeCompare(b.date));
   let live = events.filter(h => !isEndStage(h.stage));
   // Before the first change on record she was a new match, or someone you had crossed paths with.
   if (live.length && live[0].date > start && (STAGE_DEPTH[live[0].stage] || 0) > 0) {
@@ -29285,7 +29436,7 @@ function highlightRange(person) {
 
 // Newest first, by when it started. Anyone with no date at all goes last.
 function highlightCards(people) {
-  return (people || []).map(p => {
+  return (people || []).filter(p => !p.hideFromHighlights).map(p => {
     const photo = (p.photos || []).find(ph => ph.id === p.profilePhotoId) || (p.photos || [])[0] || null;
     const prof = p.profile || {};
     return {

@@ -49,6 +49,7 @@ seeded structured textures — never flat fills or per-pixel noise).
 | `tests/intentions.test.js` | What you want as several outcomes (old choices carried over), his sex and who he dates in Settings, sex per person when dating both, pronouns in the app and the AI prompts |
 | `tests/statuses.test.js` | Co-habiting/engaged/married/separated/divorced/annulled, dated stage changes and history editing, timeline colours, inferred stage changes, met-in-person markers, label formats, sticky header |
 | `tests/highlights.test.js` | Highlights cards (order, fields, the light line, own line), backup folder, start date = match/met date (Annette case) |
+| `tests/stages.test.js` | Stages built by hand with dates, held between start and end; end dated by the end date; leave out of Highlights |
 
 Every important assertion has been checked by breaking the code it guards and
 confirming the test fails.
