@@ -67,6 +67,42 @@ const P=(id,name,start,extra={})=>({id,name,dateMet:day(start),stage:'New match'
   check(u.stored().find(p=>p.id==='mid').highlight==='Slow burn','saved');
   check(!u.errs.length,'no runtime errors '+JSON.stringify(u.errs.slice(0,2)));
 
+  console.log('location without distances');
+  const CL=x=>u.w.eval('cleanLocation')(x);
+  check(CL('Dublin · 3 km away')==='Dublin'&&CL('Malahide, 5 miles away')==='Malahide'&&CL('Lives 12 km away · Swords')==='Swords'&&CL('Less than a mile away')===''&&CL('Dublin 6')==='Dublin 6','distances taken out; the place, postal districts included, kept');
+  u=boot([P('x','Xena',-5,{profile:{age:'30',location:'Howth · 8 km away'}})]);await u.wait(400);
+  await u.click(u.byText('button',/Insights/));await u.click(u.doc.querySelector('[data-open-highlights]'));await u.wait(200);
+  check(/Howth/.test(u.doc.querySelector('[data-highlights]').textContent)&&!/km/.test(u.doc.querySelector('[data-highlights]').textContent),'shown without the distance');
+
+  console.log('editing the line on the card');
+  // no lock set up: cannot edit here
+  await u.click(u.doc.querySelector('[data-highlight-line]'));await u.wait(100);
+  check(/turn on App lock/.test(u.doc.querySelector('[data-highlight-note]').textContent)&&!u.doc.querySelector('[data-highlight-editor]'),'no app lock: explains, no editing');
+  // with a lock and fingerprint
+  u=boot([P('x','Xena',-5,{stage:'Ended',endDate:day(-1),endDateSource:'manual',dates:done3(1)})],{local:{'rt:lock-hash':'h','rt:lock-salt':'s','rt:lock-cred':'c'}});await u.wait(400);
+  const LK=u.w.eval('Lock');
+  let bio=true;LK.biometricAvailable=()=>true;LK.verifyBiometric=async()=>bio;LK.check=async c=>c==='1234';
+  // the app opens locked: unlock with the passcode first
+  if(u.doc.querySelector('input[type=password]')){u.type(u.doc.querySelector('input[type=password]'),'1234');await u.click(u.byText('button',/Unlock/));await u.wait(200);}
+  await u.click(u.byText('button',/Insights/));await u.click(u.doc.querySelector('[data-open-highlights]'));await u.wait(200);
+  bio=false;
+  await u.click(u.doc.querySelector('[data-highlight-line]'));await u.wait(100);
+  check(!!u.doc.querySelector('[data-highlight-editor] input[type=password]')&&!u.doc.querySelector('[data-highlight-edit-input]'),'fingerprint not given: asks for the passcode, no editing yet');
+  u.type(u.doc.querySelector('[data-highlight-editor] input[type=password]'),'0000');await u.click(u.byText('[data-highlight-editor] button',/Unlock/));await u.wait(100);
+  check(/not right/.test(u.doc.querySelector('[data-highlight-note]').textContent)&&!u.doc.querySelector('[data-highlight-edit-input]'),'wrong passcode: still no editing');
+  await u.click(u.byText('[data-highlight-editor] button',/Cancel/));await u.wait(50);
+  bio=true;
+  await u.click(u.doc.querySelector('[data-highlight-line]'));await u.wait(100);
+  const ed=u.doc.querySelector('[data-highlight-edit-input]');
+  check(ed&&ed.value==='1 date, then it fizzled','fingerprint given: the line opens for editing');
+  u.type(ed,'1 date, no chemistry');await u.click(u.doc.querySelector('[data-highlight-save]'));await u.wait(200);
+  check(u.doc.querySelector('[data-highlight-line]').textContent==='1 date, no chemistry'&&u.stored()[0].highlight==='1 date, no chemistry','saved, and shown at once');
+  bio=false;
+  await u.click(u.doc.querySelector('[data-highlight-line]'));await u.wait(100);
+  check(!!u.doc.querySelector('[data-highlight-edit-input]'),'once unlocked, stays unlocked until Highlights is closed');
+  u.type(u.doc.querySelector('[data-highlight-edit-input]'),'');await u.click(u.doc.querySelector('[data-highlight-save]'));await u.wait(200);
+  check(u.stored()[0].highlight===''&&u.doc.querySelector('[data-highlight-line]').textContent==='1 date, then it fizzled','cleared: back to the automatic line');
+
   console.log('start date');
   u=boot([P('ann','Annette',0,{dateMet:'2026-09-04',relStart:'2026-09',relStartSource:'manual',conversationDays:[chat(-200)]})]);await u.wait(400);
   check(u.stored()[0].relStart===''&&u.w.eval('relStartDate')(u.stored()[0])==='2026-09-04','Annette: starts 4 Sep (matched), not 1 Sep, even with an older chat logged');
