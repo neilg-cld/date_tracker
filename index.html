@@ -6305,12 +6305,18 @@ function SharedImageModal({ state, people, onProfile, onChat, onCancel, onPickMa
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.9.1';
+const APP_VERSION = '4.9.2';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [
+  {
+    version: '4.9.2', date: '2026-12-29', changes: [
+      ['fixed', '"Two copies differ" kept appearing on a single phone. An upload could reach GitHub while the reply was lost (the app paused or closed mid-upload, or the signal dropped), so on the next start the phone saw its own upload as a newer copy alongside "unsent" changes. Since uploads combine safely, the app now combines the two by itself and never asks'],
+      ['fixed', 'On opening, the sync check could run before the app had counted the people on this device, take it for empty, and replace it with the synced copy, losing any change not yet uploaded. It now sees what is here first'],
+    ],
+  },
   {
     version: '4.9.1', date: '2026-12-22', changes: [
       ['added', 'Highlights: each card shows the status as a badge, top left, in the same colour as on the timeline'],
@@ -7414,6 +7420,9 @@ function RelationshipTracker() {
       const res = await DataStore.get('people-list');
       if (res && res.value) {
         const loaded = JSON.parse(res.value).map(backfillPerson);
+        // Known straight away, not on the next render: the sync check that runs
+        // next must see what is here, or it would think this device is empty.
+        peopleRef.current = loaded;
         setPeople(loaded);
         // Records tidied on loading (an old start month dropped, and the like)
         // are written back once, so the saved data carries the corrected form.
@@ -7430,6 +7439,7 @@ function RelationshipTracker() {
           if (old && old.value) migrated = migrateFromFlatList(JSON.parse(old.value));
         } catch (e) { /* no old data */ }
         const initial = migrated && migrated.length ? migrated : [];
+        peopleRef.current = initial;
         setPeople(initial);
         await DataStore.set('people-list', JSON.stringify(initial));
       }
@@ -7543,8 +7553,21 @@ function RelationshipTracker() {
         setNotice('Downloaded the newer copy — ' + remote.people.length + ' people.');
         return;
       }
-      setSyncConflict({ remote, localCount, unpushed: Sync.isDirty() });
-      setSyncState({ status: 'idle', last: lastPull, error: '' });
+      // Both sides have something. Since uploads combine rather than overwrite,
+      // there is nothing to ask: combine them — each person's most recently
+      // edited copy leads, deletions hold — and upload the result.
+      // (The usual cause, with one phone: an upload reached GitHub but the reply
+      // was lost when the app was paused mid-upload, so this device thought its
+      // own changes were still unsent and its own upload looked "newer".)
+      const here = peopleRef.current;
+      const merged = Deleted.apply(mergePeopleLists(here, remote.people).people);
+      const gained = merged.filter(p => !here.some(h => h.id === p.id)).length;
+      peopleRef.current = merged;
+      setPeople(merged);
+      await DataStore.set('people-list', JSON.stringify(merged));
+      Sync.markPulled(remote.updatedAt);
+      await pushToCloud();
+      if (gained > 0) setNotice('Synced — ' + gained + ' added from your other device' + (gained === 1 ? '' : 's') + '.');
     } catch (e) {
       if (e.code === 'NEED_PASSPHRASE') {
         setSyncState(s2 => ({ ...s2, status: 'locked', error: '' }));
@@ -14827,7 +14850,7 @@ const Local = {
 // stay as the untouched placeholder in this source file, never a hardcoded
 // date, or every future build silently carries forward whatever date happened
 // to land here last.
-const BUILD_STAMP = '2026-12-22 17:09 GMT';
+const BUILD_STAMP = '2026-12-29 16:27 GMT';
 
 // ---------- Encryption for anything that leaves this device ----------
 // Synced data and backups are locked with a passphrase before they leave the
@@ -21420,12 +21443,16 @@ function SharedImageModal({
 // shape, MINOR for new features, PATCH for fixes. The build stamp below is the
 // compile time, used to confirm which build a device is actually running.
 
-const APP_VERSION = '4.9.1';
+const APP_VERSION = '4.9.2';
 
 // Entries newest first. Types follow Keep a Changelog: added / changed / fixed /
 // removed / security. Versions before 1.1.0 were reconstructed from the
 // development history, so their dates are approximate.
 const CHANGELOG = [{
+  version: '4.9.2',
+  date: '2026-12-29',
+  changes: [['fixed', '"Two copies differ" kept appearing on a single phone. An upload could reach GitHub while the reply was lost (the app paused or closed mid-upload, or the signal dropped), so on the next start the phone saw its own upload as a newer copy alongside "unsent" changes. Since uploads combine safely, the app now combines the two by itself and never asks'], ['fixed', 'On opening, the sync check could run before the app had counted the people on this device, take it for empty, and replace it with the synced copy, losing any change not yet uploaded. It now sees what is here first']]
+}, {
   version: '4.9.1',
   date: '2026-12-22',
   changes: [['added', 'Highlights: each card shows the status as a badge, top left, in the same colour as on the timeline']]
@@ -22245,6 +22272,9 @@ function RelationshipTracker() {
       const res = await DataStore.get('people-list');
       if (res && res.value) {
         const loaded = JSON.parse(res.value).map(backfillPerson);
+        // Known straight away, not on the next render: the sync check that runs
+        // next must see what is here, or it would think this device is empty.
+        peopleRef.current = loaded;
         setPeople(loaded);
         // Records tidied on loading (an old start month dropped, and the like)
         // are written back once, so the saved data carries the corrected form.
@@ -22261,6 +22291,7 @@ function RelationshipTracker() {
           if (old && old.value) migrated = migrateFromFlatList(JSON.parse(old.value));
         } catch (e) {/* no old data */}
         const initial = migrated && migrated.length ? migrated : [];
+        peopleRef.current = initial;
         setPeople(initial);
         await DataStore.set('people-list', JSON.stringify(initial));
       }
@@ -22408,16 +22439,21 @@ function RelationshipTracker() {
         setNotice('Downloaded the newer copy — ' + remote.people.length + ' people.');
         return;
       }
-      setSyncConflict({
-        remote,
-        localCount,
-        unpushed: Sync.isDirty()
-      });
-      setSyncState({
-        status: 'idle',
-        last: lastPull,
-        error: ''
-      });
+      // Both sides have something. Since uploads combine rather than overwrite,
+      // there is nothing to ask: combine them — each person's most recently
+      // edited copy leads, deletions hold — and upload the result.
+      // (The usual cause, with one phone: an upload reached GitHub but the reply
+      // was lost when the app was paused mid-upload, so this device thought its
+      // own changes were still unsent and its own upload looked "newer".)
+      const here = peopleRef.current;
+      const merged = Deleted.apply(mergePeopleLists(here, remote.people).people);
+      const gained = merged.filter(p => !here.some(h => h.id === p.id)).length;
+      peopleRef.current = merged;
+      setPeople(merged);
+      await DataStore.set('people-list', JSON.stringify(merged));
+      Sync.markPulled(remote.updatedAt);
+      await pushToCloud();
+      if (gained > 0) setNotice('Synced — ' + gained + ' added from your other device' + (gained === 1 ? '' : 's') + '.');
     } catch (e) {
       if (e.code === 'NEED_PASSPHRASE') {
         setSyncState(s2 => ({
